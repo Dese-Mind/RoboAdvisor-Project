@@ -161,7 +161,7 @@ def render(goal_options: Mapping[str, GoalType]) -> tuple[GoalInputs, FinancialI
             for key, prompt in OPEN_QUESTIONS.items():
                 _widget("text_area", key, f"{key}｜{prompt}", default="", max_chars=MAX_ANSWER_CHARS)
         _widget("checkbox", "use_cgu", "允許雲端補充診斷及顧問解說（需要 API 金鑰）", default=False,
-                help="雲端診斷可能傳送已填的開放題與雷達分數；顧問解說會傳送摘要。")
+                help="雲端診斷可能傳送開放題與雷達分數；顧問解說會傳送目標報酬、預備金月數、行為摘要及再平衡門檻。")
 
     left, right = st.columns(2)
     if step > 1 and left.button("← 上一步", key="client_wizard_previous"):

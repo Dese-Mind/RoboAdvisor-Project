@@ -103,6 +103,14 @@ def save_kyc(
     return record
 
 
+def delete_kyc_records(path: Path) -> bool:
+    """Remove only the KYC/advice snapshot while holding the writers' lock."""
+    with _write_lock(path):
+        existed = path.is_file()
+        path.unlink(missing_ok=True)
+        return existed
+
+
 def save_advice(
     path: Path, kyc: KYCRecord, symbols: tuple[str, ...], personal_view: PersonalView | None,
     decision_cycle: str, recommendation: Recommendation,

@@ -18,14 +18,15 @@ import streamlit as st
 
 from advisor import DISCLAIMER, OLLAMA_MODEL, OLLAMA_URL, AdvisorResult, explain, rule_advice
 from client_records import (
-    RECORD_FILENAME, AdviceRecord, KYCRecord, PersonalView, Recommendation, load_records, save_advice, save_kyc,
+    RECORD_FILENAME, AdviceRecord, KYCRecord, PersonalView, Recommendation, delete_kyc_records,
+    load_records, save_advice, save_kyc,
 )
 from config import (
     AUDIT_CLIENT_PROFILE_OPTION, DEFAULT_ASSETS, DEFAULT_HISTORY_YEARS, DEFAULT_INITIAL_CASH,
-    DEFAULT_MIN_ORDER_VALUE_USD, DEFAULT_RISK_FREE_RATE,
-    KYC_RISK_LIMITS, KYC_VOLATILITY_CAPS, parse_symbols, valid_symbols,
+    DEFAULT_MIN_ORDER_VALUE_USD, DEFAULT_RISK_FREE_RATE, DEFENSIVE_ASSET_CLASSES, RISKY_ASSET_CLASSES,
+    KYC_RISK_LIMITS, KYC_VOLATILITY_CAPS, asset_class, parse_symbols, valid_symbols,
 )
-from execution_agent import AccountState, ExecutionError, OrderBasket, RoboExecutionAgent
+from execution_agent import AccountState, ExecutionError, OrderBasket, RoboExecutionAgent, assess_projected_risk
 from kyc_wizard import render as render_kyc_wizard, restore_draft
 from kyc_engine import (
     CGU_ENDPOINT, CGU_MODELS, GoalType, InvestorProfile, TrafficLight, build_investor_profile,
@@ -116,6 +117,48 @@ def restore_client_records() -> None:
         st.session_state["client_steps"] = "① 財務健檢"
     st.session_state.pop("client_restore_error", None)
     st.session_state["client_restore_success"] = True
+
+
+def clear_client_session(*, all_personal: bool) -> None:
+    """Discard personal inputs and derived data while retaining navigation and settings."""
+    exact = {"kyc_wizard_step", "audit_market", "audit_backtest", "audit_market_error",
+             "stress_crisis_result", "stress_tau_result", "audit_profile_selection"}
+    account_keys = {"client_basket", "client_account_state", "client_account_history",
+                    "client_account_history_error", "client_account_recommendation_key",
+                    "client_receipts", "client_last_quotes", "client_quote_error"}
+    for key in list(st.session_state):
+        if (all_personal and (key.startswith(("client_", "_client_wizard_", "audit_client_profile")) or key in exact)
+                or not all_personal and key in account_keys):
+            del st.session_state[key]
+
+
+def privacy_controls() -> None:
+    """Offer explicit, scoped local deletion and explain external data flows."""
+    with st.expander("隱私與本機資料", expanded=False):
+        st.write(f"本機資料目錄：{DATA_DIR}")
+        st.caption("健檢與配置儲存在 client_advice.json；本機模擬帳戶與交易紀錄另外儲存。"
+                   "刪除不會移除已下載的檔案、備份或雲端服務上的資料。")
+        st.write("只有勾選允許雲端診斷且提供金鑰時，開放題與雷達分數可能傳送給雲端服務；"
+                 "顧問解說會傳送目標報酬、預備金月數、行為摘要及再平衡門檻。"
+                 "本機 Ollama 只接收摘要。Yahoo Finance 收到查詢標的與期間；"
+                 "使用 Alpaca Paper 時，帳戶查詢與委託會傳送給 Alpaca。")
+        st.warning("刪除後無法復原。若其他視窗仍開啟並儲存資料，紀錄可能再次出現。")
+        scope = st.selectbox("選擇要刪除的本機資料", (
+            "僅健檢與配置紀錄", "僅本機模擬帳戶與交易紀錄", "以上兩類全部刪除",
+        ), key="privacy_delete_scope")
+        confirmed = st.checkbox("我了解所選資料會永久刪除", key=f"privacy_delete_confirm_{scope}")
+        if st.button("刪除所選本機資料", key="privacy_delete_button", disabled=not confirmed):
+            try:
+                if scope != "僅本機模擬帳戶與交易紀錄":
+                    delete_kyc_records(RECORD_PATH)
+                if scope != "僅健檢與配置紀錄":
+                    RoboExecutionAgent("local", data_dir=DATA_DIR).delete_local_data()
+                clear_client_session(all_personal=scope != "僅本機模擬帳戶與交易紀錄")
+                st.session_state["privacy_reset_confirmation"] = scope
+                st.session_state["privacy_deleted"] = True
+                st.rerun()
+            except (OSError, ValueError, ExecutionError) as error:
+                st.error(f"刪除未完全完成，部分所選檔案可能已刪除：{error}；請檢查本機資料目錄。")
 
 
 def plot_radar(scores: dict[str, float]) -> go.Figure:
@@ -467,6 +510,8 @@ def sidebar() -> tuple[bool, str, str, str, str, str, bool]:
         ai_enabled = st.toggle("AI 市場觀點", value=True, key="client_ai_enabled")
         with st.expander("🤖 AI 顧問設定", expanded=False):
             st.caption("有金鑰且同意傳送時先使用雲端；否則嘗試本機模型，最後使用離線規則。")
+            st.caption("雲端僅在問卷勾選同意後啟用：可能傳送開放題、雷達分數，及目標報酬、"
+                       "預備金月數、行為與再平衡摘要。請勿在開放題輸入姓名、帳號等個資。")
             cgu_url = st.text_input("雲端 API 位址", value=CGU_ENDPOINT, on_change=reset_cgu_connection_status)
             cgu_model = st.selectbox("雲端模型名稱", CGU_MODELS, on_change=reset_cgu_connection_status)
             cgu_key = st.text_input("雲端 API Key", value=os.getenv("CGU_API_KEY", ""), type="password",
@@ -550,6 +595,26 @@ def show_recommendation(result: Recommendation, profile: InvestorProfile) -> Non
     st.markdown(f'<div class="market-card"><h4>{title}</h4><p>{explanation}</p></div>', unsafe_allow_html=True)
     st.caption(f"配置資料截至 {pd.Timestamp(result['as_of']).date()}。預期報酬與波動是估計值。")
     st.caption("一般參考配置按資產類別分配，未套用個人風險限制。")
+    risky_weight = sum(weight for ticker, weight in result["weights"].items()
+                       if asset_class(ticker) in RISKY_ASSET_CLASSES)
+    defensive_weight = sum(weight for ticker, weight in result["weights"].items()
+                           if asset_class(ticker) in DEFENSIVE_ASSET_CLASSES)
+    estimated_return = result["metrics"]["您的投資組合"]["預期年化報酬"]
+    estimated_volatility = result["metrics"]["您的投資組合"]["預估年化波動"]
+    st.markdown("##### 為什麼是這樣配置？")
+    st.write(f"系統依財務能力和問卷結果設定高風險上限 {profile.constraints.max_risky_weight:.0%}，"
+             f"防禦資產下限 {profile.constraints.min_defensive_weight:.0%}。本次建議分別為 "
+             f"{risky_weight:.1%} 和 {defensive_weight:.1%}。")
+    st.write(f"預估年化波動為 {estimated_volatility:.1%}：這是根據歷史資料估算的年度波動程度，"
+             "不代表一年最多只會虧損這個比例。")
+    required = profile.risk_need.required_ror
+    if required is not None:
+        st.write(f"目前目標約需年化 {required:.1%}，模型估計報酬約 {estimated_return:.1%}。"
+                 + ("估計報酬較低，可考慮增加投入、延長期限或調整目標。" if estimated_return < required
+                    else "估計報酬不低於需求，但實際結果仍可能不同，請定期檢視。"))
+    else:
+        st.write("目前無法以單一報酬率比較目標；請查看財務健檢的進階資料，確認投入與期限。")
+    st.caption("以上比較未完整涵蓋稅費、換匯、通膨或報酬路徑，不能保證達標。")
     if result["fallback"]:
         st.warning(str(result["fallback"]))
     left, right = st.columns([1, 1], gap="large")
@@ -608,17 +673,19 @@ def show_account(
         st.session_state.pop("client_last_quotes", None)
         try:
             with st.spinner("正在取得最新可用報價…"):
-                history = download_history(targets, cutoff)
+                history = download_history(symbols, cutoff)
                 if history.close.index[-1] < pd.Timestamp(result["market_last_observation"]):
                     raise MarketDataError(f"{history.source} 回傳的歷史行情早於配置快照，請稍後更新報價。")
-                st.session_state["client_last_quotes"] = (quote_key, download_live_quotes(symbols))
+                st.session_state["client_last_quotes"] = (quote_key, download_live_quotes(symbols), history.close)
             st.session_state.pop("client_quote_error", None)
         except (ValueError, RuntimeError, OSError) as error:
             st.session_state["client_quote_error"] = (quote_scope, str(error))
     stored_quotes = st.session_state.get("client_last_quotes")
     quote: LiveQuotes | None = None
-    if isinstance(stored_quotes, tuple) and stored_quotes[0] == quote_key:
+    risk_history: pd.DataFrame | None = None
+    if isinstance(stored_quotes, tuple) and len(stored_quotes) == 3 and stored_quotes[0] == quote_key:
         quote = stored_quotes[1]
+        risk_history = stored_quotes[2]
     failure = st.session_state.get("client_quote_error")
     block_reason = failure[1] if failure is not None and failure[0] == quote_scope else None
     if quote is not None:
@@ -662,12 +729,15 @@ def show_account(
         ]), hide_index=True, width="stretch")
 
     st.subheader("AI 代理的調整建議")
+    st.info("目前使用本機模擬帳戶。" if agent.mode == "local" else
+            "目前使用 Alpaca Paper 模擬帳戶；委託會傳送到 Alpaca Paper。")
     if result["market_source"] != YAHOO_SOURCE:
         block_reason = "此配置使用合成行情，僅供離線演示，不能用於委託。請改用 Yahoo Finance 重新產生配置。"
     if not result["volatility_met"]:
-        st.warning("目前建議的預估波動高於您的設定上限，執行前請留意。")
+        volatility_reason = "目前建議的預估波動高於您的設定上限，請重新產生符合限制的配置。"
+        block_reason = f"{block_reason} {volatility_reason}" if block_reason else volatility_reason
     if block_reason is not None:
-        st.warning(f"行情熔斷，已暫停再平衡委託。{block_reason}")
+        st.warning(f"安全檢查未通過，已暫停再平衡委託。{block_reason}")
         st.session_state.pop("client_basket", None)
     elif quote is None:
         st.info("更新帳戶報價後，可檢查建議委託。")
@@ -707,17 +777,34 @@ def show_account(
                        f"低於 USD {DEFAULT_MIN_ORDER_VALUE_USD} 的委託不送出。"
                        "現金優先補齊可能使部分持倉仍偏離目標，請檢視預估權重。")
             if candidate.needs_rebalance:
-                basket = candidate
                 st.write("以下委託依序先賣出、再買入。")
-                st.dataframe(basket.orders_df.rename(columns={
+                st.dataframe(candidate.orders_df.rename(columns={
                     "ticker": "標的", "action": "方向", "qty": "股數", "reference_price": "參考價格",
                     "estimated_trade_value": "預估金額", "estimated_commission": "預估手續費",
                 }), hide_index=True, width="stretch")
                 st.dataframe(pd.DataFrame([
-                    {"標的": ticker, "報價時間": quote.times[ticker]} for ticker in basket.orders_df["ticker"]
+                    {"標的": ticker, "報價時間": quote.times[ticker]} for ticker in candidate.orders_df["ticker"]
                 ]), hide_index=True, width="stretch")
-                st.caption(f"預估總手續費 USD {basket.estimated_commission:,.2f}。"
+                st.caption(f"預估總手續費 USD {candidate.estimated_commission:,.2f}。"
                            "本機以參考價格成交，Alpaca 使用當日限價單。")
+                if agent.mode == "alpaca":
+                    st.caption("券商可能部分成交或價格變動；預估權重不保證是實際結果，"
+                               "提交後請確認成交狀態並重新檢視帳戶風險。")
+                try:
+                    if risk_history is None:
+                        raise ValueError("缺少歷史行情，請重新更新帳戶報價。")
+                    risk = assess_projected_risk(candidate, profile.constraints, risk_history)
+                    st.caption(f"預估調整後：高風險 {risk.risky_weight:.2%}｜防禦資產與現金 {risk.defensive_weight:.2%}｜"
+                               f"年化波動 {risk.annual_volatility:.2%}。波動依近期共同歷史資料估算。")
+                    if risk.violations:
+                        block_reason = " ".join(risk.violations)
+                        st.error(f"預估調整後不符合風險限制，已停用委託。{block_reason}")
+                    else:
+                        st.success("預估調整後符合目前風險限制；實際成交與市場變動仍可能改變結果。")
+                        basket = candidate
+                except (ValueError, KeyError, ArithmeticError) as error:
+                    block_reason = str(error)
+                    st.error(f"無法確認調整後風險，已停用委託。{block_reason}")
     st.markdown(f'<div class="risk-disclosure">{DISCLAIMER} 請確認委託內容及預估成本後再執行模擬下單。</div>',
                 unsafe_allow_html=True)
     submit = st.button("🚀 確認授權 AI 代理執行下單", type="primary", key="client_submit_rebalance",
@@ -726,6 +813,11 @@ def show_account(
         try:
             with st.spinner("正在處理委託…"):
                 quote.check_freshness()
+                if risk_history is None:
+                    raise ValueError("缺少歷史行情，請重新更新帳戶報價。")
+                risk = assess_projected_risk(basket, profile.constraints, risk_history)
+                if risk.violations:
+                    raise ValueError("預估調整後不符合風險限制：" + " ".join(risk.violations))
                 fills = agent.execute_orders(basket)
             st.session_state["client_receipts"] = fills
             st.session_state.pop("client_basket", None)
@@ -780,6 +872,12 @@ def render_client_app() -> None:
         '<h1>讓投資，回到生活的節奏。</h1>'
         '<p>從了解自己開始，建立適合您的投資計畫。</p></div>', unsafe_allow_html=True,
     )
+    reset_scope = st.session_state.pop("privacy_reset_confirmation", None)
+    if reset_scope:
+        st.session_state[f"privacy_delete_confirm_{reset_scope}"] = False
+    if st.session_state.pop("privacy_deleted", False):
+        st.success("已刪除所選本機資料，並清除相關畫面快取。")
+    privacy_controls()
     if RECORD_PATH.is_file():
         st.button("載入上次健檢與建議紀錄", key="client_restore_records", on_click=restore_client_records,
                   help="包含本機 JSON 內的問卷回答、風險畫像與配置快照。")

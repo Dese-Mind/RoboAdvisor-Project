@@ -15,18 +15,22 @@ from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation, ROUND_DOWN, ROUND_UP
 import io
 import json
+import math
 import os
 from pathlib import Path
 import re
 import sqlite3
 from tempfile import NamedTemporaryFile, TemporaryDirectory
 import time
-from typing import Literal, TypeAlias, TypedDict
+from typing import Literal, Protocol, TypeAlias, TypedDict
 from uuid import uuid4
 
 import pandas as pd
 
-from config import DEFAULT_MIN_ORDER_VALUE_USD
+from config import (
+    DEFAULT_MIN_ORDER_VALUE_USD, DEFENSIVE_ASSET_CLASSES, RISKY_ASSET_CLASSES, TRADING_DAYS,
+    asset_class, default_asset_cap,
+)
 
 Mode: TypeAlias = Literal["local", "alpaca"]
 Side: TypeAlias = Literal["SELL", "BUY"]
@@ -194,6 +198,67 @@ class OrderBasket:
         return frame
 
 
+@dataclass(frozen=True)
+class ProjectedRisk:
+    risky_weight: float
+    defensive_weight: float
+    annual_volatility: float
+    violations: tuple[str, ...]
+
+
+class RiskConstraints(Protocol):
+    max_risky_weight: float
+    min_defensive_weight: float
+    max_annual_volatility: float
+
+
+def assess_projected_risk(basket: OrderBasket, constraints: RiskConstraints, prices: pd.DataFrame) -> ProjectedRisk:
+    """Check projected weights and estimate volatility from the latest common daily returns."""
+    weights = {ticker: float(after) for ticker, _, _, after in basket._weights}
+    if (not weights or any(not math.isfinite(value) or value < 0 for value in weights.values())
+            or abs(sum(weights.values()) - 1.0) > 1e-8):
+        raise ValueError("預估調整後權重無效，無法檢查風險。")
+    limits = (constraints.max_risky_weight, constraints.min_defensive_weight, constraints.max_annual_volatility)
+    if any(not math.isfinite(float(value)) or not 0 <= value <= 1 for value in limits):
+        raise ValueError("風險限制無效，無法檢查委託。")
+    holdings = {ticker: weight for ticker, weight in weights.items() if ticker != "現金" and weight > 1e-12}
+    risky = sum(weight for ticker, weight in holdings.items() if asset_class(ticker) in RISKY_ASSET_CLASSES)
+    defensive = weights.get("現金", 0.0) + sum(
+        weight for ticker, weight in holdings.items() if asset_class(ticker) in DEFENSIVE_ASSET_CLASSES
+    )
+    violations = []
+    tolerance = 1e-8
+    if risky > constraints.max_risky_weight + tolerance:
+        violations.append(f"高風險資產 {risky:.2%} 超過上限 {constraints.max_risky_weight:.2%}。")
+    if defensive < constraints.min_defensive_weight - tolerance:
+        violations.append(f"防禦資產與現金 {defensive:.2%} 低於下限 {constraints.min_defensive_weight:.2%}。")
+    for ticker, weight in holdings.items():
+        cap = default_asset_cap(ticker, asset_class(ticker))
+        if weight > cap + tolerance:
+            violations.append(f"{ticker} 預估權重 {weight:.2%} 超過單一標的上限 {cap:.2%}。")
+    if holdings:
+        if not set(holdings).issubset(prices.columns):
+            raise ValueError("缺少持倉標的的歷史行情，無法檢查調整後波動。")
+        history = prices.loc[:, list(holdings)].tail(TRADING_DAYS + 1)
+        if len(history) < 61 or history.isna().any().any() or (history <= 0).any().any():
+            raise ValueError("共同歷史行情不足或無效，無法檢查調整後波動。")
+        returns = history.pct_change(fill_method=None).dropna()
+        if len(returns) < 60 or not all(math.isfinite(float(value)) for value in returns.to_numpy().flat):
+            raise ValueError("共同歷史行情不足或無效，無法檢查調整後波動。")
+        covariance = returns.cov() * TRADING_DAYS
+        vector = pd.Series(holdings)
+        covariance = covariance.reindex(index=vector.index, columns=vector.index)
+        variance = float(vector @ covariance @ vector)
+        if not math.isfinite(variance) or variance < -1e-12:
+            raise ValueError("無法計算調整後波動。")
+        volatility = math.sqrt(max(variance, 0.0))
+    else:
+        volatility = 0.0
+    if volatility > constraints.max_annual_volatility + tolerance:
+        violations.append(f"預估年化波動 {volatility:.2%} 超過上限 {constraints.max_annual_volatility:.2%}。")
+    return ProjectedRisk(risky, defensive, volatility, tuple(violations))
+
+
 class RoboExecutionAgent:
     """Manage account snapshots, plan rebalances, and execute approved baskets.
 
@@ -298,6 +363,21 @@ class RoboExecutionAgent:
             )
             self._save_local(state)
             return state
+
+    def delete_local_data(self) -> tuple[str, ...]:
+        """Delete the local account and transaction ledger, serialized with writers."""
+        if self.mode != "local":
+            raise ExecutionError("僅能刪除本機模擬帳戶資料。")
+        removed = []
+        try:
+            with self._execution_lock():
+                for path in (self.state_path, self.history_path):
+                    if path.is_file():
+                        path.unlink()
+                        removed.append(path.name)
+        except sqlite3.Error as error:
+            raise ExecutionError("無法鎖定本機帳戶資料。") from error
+        return tuple(removed)
 
 
     def _request(
