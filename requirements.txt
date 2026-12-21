@@ -1,0 +1,15 @@
+streamlit
+numpy
+pandas
+scipy
+plotly
+yfinance
+requests
+scikit-learn
+threadpoolctl
+tzdata
+pywebview
+
+# Optional: xgboost enables the XGBoost market model; without it the application
+# falls back to scikit-learn and displays the actual model and version. Install a
+# version compatible with the selected Python environment before packaging.
