@@ -28,7 +28,7 @@
 
 ## 快速開始｜Windows 版
 
-1. 開啟 **[下載頁面](https://github.com/Dese-Mind/RoboAdvisor-Project/releases/latest)**，或[直接下載 Windows 執行檔](https://github.com/Dese-Mind/RoboAdvisor-Project/releases/download/v1.0.0/AI_Robo_Advisor.exe)。
+1. 開啟 **[下載頁面](https://github.com/Dese-Mind/RoboAdvisor-Project/releases/latest)**，或[直接下載 Windows 執行檔](https://github.com/Dese-Mind/RoboAdvisor-Project/releases/latest/download/AI_Robo_Advisor.exe)。
 2. 在 **Assets** 下點選 `AI_Robo_Advisor.exe`。若未看到清單，請先展開 Assets。
 3. 下載完成後，雙擊執行檔；首次啟動可能需要等待。
 

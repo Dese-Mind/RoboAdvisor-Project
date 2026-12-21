@@ -44,7 +44,9 @@ def run_streamlit(port: int) -> None:
         streamlit.__path__.insert(0, str(app_path.parent / "streamlit"))
     from streamlit.web import cli as streamlit_cli
 
-    sys.argv = ["streamlit", "run", str(app_path), "--server.headless=true",
+    # Frozen builds are not installed in site-packages, so Streamlit otherwise
+    # infers development mode and rejects the dynamically selected server port.
+    sys.argv = ["streamlit", "run", str(app_path), "--global.developmentMode=false", "--server.headless=true",
                 "--server.address=127.0.0.1", f"--server.port={port}",
                 "--server.fileWatcherType=none", "--browser.gatherUsageStats=false"]
     raise SystemExit(streamlit_cli.main())
