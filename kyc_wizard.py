@@ -107,8 +107,9 @@ def render(goal_options: Mapping[str, GoalType]) -> tuple[GoalInputs, FinancialI
     draft = st.session_state.setdefault(_DRAFT, {})
     step = st.session_state.setdefault("kyc_wizard_step", 1)
     titles = ("基本背景與投資目標", "目前財務狀況", "面對波動的反應")
-    st.markdown(f"**步驟 {step} / 3：{titles[step - 1]}**")
-    st.progress(step / 3, text=f"已進入第 {step} 步，共 3 步")
+    st.caption(f"財務健檢　·　步驟 {step} / 3")
+    st.subheader(titles[step - 1])
+    st.progress(step / 3)
     if step == 1:
         one, two = st.columns(2)
         with one:

@@ -14,6 +14,10 @@ st.markdown("""
 [data-testid="stSidebar"], [data-testid="stSidebarContent"] {
     background-color: #FFFFFF; color: #0F172A;
 }
+[data-testid="stMainBlockContainer"] {max-width: 1240px; padding-top: 2rem; padding-bottom: 3rem;}
+[data-testid="stSidebarContent"] {border-right: 1px solid #E2E8F0;}
+[data-testid="stMain"] h2, [data-testid="stMain"] h3 {letter-spacing: -.02em;}
+[data-testid="stMain"] [data-testid="stCaptionContainer"] {color: #475569;}
 [data-testid="stMain"] h1, [data-testid="stMain"] h2,
 [data-testid="stMain"] h3, [data-testid="stMain"] h4,
 [data-testid="stMain"] h5, [data-testid="stMain"] h6,
@@ -64,8 +68,14 @@ input::placeholder, textarea::placeholder {color: #475569; opacity: 1;}
 [data-testid^="stBaseButton"]:disabled {
     background-color: #E2E8F0; color: #475569; border-color: #CBD5E1;
 }
-[data-testid="stTabs"] [role="tablist"] {background-color: #FFFFFF;}
-[data-testid="stTabs"] [role="tab"] {background-color: #FFFFFF; color: #0F172A;}
+[data-testid="stTabs"] [role="tablist"] {
+    background-color: #FFFFFF; border: 1px solid #E2E8F0; border-radius: 14px;
+    padding: .3rem; gap: .25rem; overflow-x: auto;
+}
+[data-testid="stTabs"] [role="tab"] {
+    background-color: #FFFFFF; color: #0F172A; border-radius: 10px;
+    min-height: 2.75rem; padding: .45rem .9rem; white-space: nowrap;
+}
 [data-testid="stTabs"] [role="tab"][aria-selected="true"] {
     background-color: #E4F0EB; color: #124535;
 }
@@ -84,8 +94,14 @@ input::placeholder, textarea::placeholder {color: #475569; opacity: 1;}
 
 [data-testid="stMetric"] {
     background-color: #FFFFFF; color: #0F172A;
-    border: 1px solid #D9E2E8; border-radius: 15px; padding: 1rem;
+    border: 1px solid #D9E2E8; border-radius: 15px; padding: 1rem 1.15rem;
+    height: 100%; box-shadow: 0 3px 12px #0F172A08;
 }
+[data-testid="stExpander"] {background: #FFFFFF; color: #0F172A;
+    border: 1px solid #D9E2E8; border-radius: 12px;}
+[data-testid="stExpander"] summary {color: #0F172A;}
+[data-testid="stPopoverBody"] {background: #FFFFFF; color: #0F172A;}
+[data-testid="stMain"] [data-testid="stButton"] button {border-radius: 10px;}
 [data-testid="stProgress"] [role="progressbar"] {background-color: #D9E2E8;}
 [data-testid="stProgress"] [role="progressbar"] > div {background-color: #1B5E4A;}
 [data-testid="stProgress"] [data-baseweb="progress-bar"] > div:first-child {background-color: #D9E2E8;}
@@ -93,15 +109,15 @@ input::placeholder, textarea::placeholder {color: #475569; opacity: 1;}
 [data-testid="stProgress"] p {color: #0F172A;}
 
 /* Custom cards use explicit foreground colours on every surface. */
-.hero {padding: 2.3rem 2.5rem; border-radius: 24px;
+.hero {padding: 1.8rem 2rem; border-radius: 20px;
     background: linear-gradient(110deg, #103D34, #1B5E4A); color: #FFFFFF;
     margin: 0 0 1.5rem; box-shadow: 0 16px 40px #173c3021;}
 .hero, .hero * {color: #FFFFFF !important;}
 .hero .eyebrow {text-transform: uppercase; letter-spacing: .16em; font-size: .75rem;}
-.hero h1 {font-family: serif; font-size: 3rem; font-weight: 400; margin: .35rem 0;}
-.hero p {margin: 0; font-size: 1rem;}
-.audit-head {padding: 1.5rem 1.8rem; border-radius: 18px;
-    background: linear-gradient(110deg, #172E48, #275B70); color: #FFFFFF; margin-bottom: 1rem;}
+.hero h1 {font-family: sans-serif; font-size: clamp(1.7rem, 3vw, 2.4rem); font-weight: 700; margin: .35rem 0;}
+.hero p {margin: 0; font-size: 1rem; line-height: 1.65;}
+.audit-head {padding: 1.8rem 2rem; border-radius: 20px;
+    background: linear-gradient(110deg, #103D34, #1B5E4A); color: #FFFFFF; margin-bottom: 1rem;}
 .audit-head, .audit-head * {color: #FFFFFF !important;}
 .audit-head h1 {margin: 0; font-size: 2rem;}
 .audit-head p {margin: .35rem 0 0;}
@@ -176,8 +192,11 @@ input::placeholder, textarea::placeholder {color: #475569; opacity: 1;}
     border-radius: 10px; padding: .8rem 1rem; font-size: .9rem; line-height: 1.6;}
 .landing-disclosure {flex-basis: 100%; margin-top: .4rem;}
 @media (max-width: 700px) {
+    [data-testid="stMainBlockContainer"] {padding-top: 1rem;}
     .insight-grid {grid-template-columns: 1fr;}
-    .hero h1 {font-size: 2.2rem;}
+    .hero {padding: 1.5rem;}
+    .hero h1 {font-size: 1.8rem;}
+    .audit-head {padding: 1.5rem;}
     .landing-hero {padding: 3rem 1.25rem;}
     .landing-hero h1 {font-size: clamp(1.6rem, 6vw, 2.2rem);}
     .landing-features {grid-template-columns: 1fr;}
@@ -249,13 +268,11 @@ else:
     st.sidebar.button("← 返回首頁", key="back_to_home", width="stretch", on_click=navigate, args=("home",))
 
 if page == "client":
-    st.title("個人 AI 理財機器人")
     with st.spinner("正在載入客戶端，首次啟動可能需要一些時間…"):
         from app_client import render_client_app
 
     render_client_app()
 elif page == "audit":
-    st.title("量化稽核與風控後台")
     with st.spinner("正在載入稽核端，首次啟動可能需要一些時間…"):
         from app_audit import render_audit_app
 

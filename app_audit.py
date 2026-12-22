@@ -85,7 +85,8 @@ def build_presets() -> dict[str, InvestorProfile]:
 def settings_sidebar() -> dict[str, Any]:
     """取得實驗參數，保存純值供 Streamlit 重跑時比較。"""
     with st.sidebar:
-        st.header("實驗控制台")
+        st.header("回測設定")
+        st.caption("先選擇畫像、期間與行情，其他條件可在進階設定調整。")
         imported = st.session_state.get("audit_client_profile")
         choices = (AUDIT_CLIENT_PROFILE_OPTION, *PRESETS) if isinstance(imported, InvestorProfile) else PRESETS
         if st.session_state.get("audit_profile_selection") not in choices:
@@ -96,24 +97,6 @@ def settings_sidebar() -> dict[str, Any]:
             help="回測起點之前也需要足夠行情訓練模型；歷史不足時將顯示較短的實際回測期間。",
         ))
         frequency = st.selectbox("再平衡頻率", ("每月", "每季"))
-        if frequency == "每月":
-            training_periods = int(st.number_input(
-                "模型訓練期間（月）", min_value=MIN_MONTHLY_TRAINING_PERIODS,
-                max_value=MAX_MONTHLY_TRAINING_PERIODS, value=DEFAULT_MONTHLY_TRAINING_PERIODS,
-                step=1, key="audit_training_months",
-                help="每個決策日使用最近指定月數訓練，與回測年數不同。",
-            ))
-        else:
-            training_periods = int(st.number_input(
-                "模型訓練期間（季）", min_value=4, max_value=40,
-                value=DEFAULT_QUARTERLY_TRAINING_PERIODS, step=1, key="audit_training_quarters",
-                help="每季為一期；每個決策日使用最近指定季數訓練。",
-            ))
-        st.caption("訓練時間越長，需要越多共同歷史行情；不足時請縮短訓練期間或更換歷史較長的標的。")
-        execution = st.selectbox("成交價格基準", ("收盤價", "隔日開盤價"))
-        bps = float(st.number_input("單邊交易成本（bps）", min_value=0.0, max_value=1000.0,
-                                    value=DEFAULT_TRANSACTION_COST_RATE * 10_000, step=1.0))
-        mode = st.selectbox("AI 訊號整合模式", list(MODES))
         source = st.selectbox("行情資料", (YAHOO_SOURCE, SYNTHETIC_SOURCE))
         symbols_text = st.text_input("投資標的池", ", ".join(DEFAULT_ASSETS), key="audit_assets_text",
                                      help="輸入 Yahoo Finance 代號，以逗號分隔；未知標的歸類為股票。")
@@ -121,8 +104,27 @@ def settings_sidebar() -> dict[str, Any]:
         if not valid_symbols(symbols):
             st.error("請輸入至少兩個有效的投資標的。")
             st.stop()
-        st.caption(f"初始本金 US$ {DEFAULT_INITIAL_CASH:,.0f}｜Rf {DEFAULT_RISK_FREE_RATE:.0%}｜"
-                   f"τ {DEFAULT_TAU:g}｜隨機種子 {DEFAULT_RANDOM_SEED}")
+        with st.expander("進階設定｜模型與交易成本", expanded=False):
+            if frequency == "每月":
+                training_periods = int(st.number_input(
+                    "模型訓練期間（月）", min_value=MIN_MONTHLY_TRAINING_PERIODS,
+                    max_value=MAX_MONTHLY_TRAINING_PERIODS, value=DEFAULT_MONTHLY_TRAINING_PERIODS,
+                    step=1, key="audit_training_months",
+                    help="每個決策日使用最近指定月數訓練，與回測年數不同。",
+                ))
+            else:
+                training_periods = int(st.number_input(
+                    "模型訓練期間（季）", min_value=4, max_value=40,
+                    value=DEFAULT_QUARTERLY_TRAINING_PERIODS, step=1, key="audit_training_quarters",
+                    help="每季為一期；每個決策日使用最近指定季數訓練。",
+                ))
+            st.caption("訓練時間越長，需要更多共同歷史行情；不足時請縮短期間或更換標的。")
+            execution = st.selectbox("成交價格基準", ("收盤價", "隔日開盤價"))
+            bps = float(st.number_input("單邊交易成本（bps）", min_value=0.0, max_value=1000.0,
+                                        value=DEFAULT_TRANSACTION_COST_RATE * 10_000, step=1.0))
+            mode = st.selectbox("AI 訊號整合模式", list(MODES))
+            st.caption(f"初始本金 US$ {DEFAULT_INITIAL_CASH:,.0f}｜Rf {DEFAULT_RISK_FREE_RATE:.0%}｜"
+                       f"τ {DEFAULT_TAU:g}｜隨機種子 {DEFAULT_RANDOM_SEED}")
     return {"preset": preset, "years": years, "frequency": frequency, "training_periods": training_periods, "execution": execution,
             "bps": bps, "mode": MODES[mode], "source": source, "symbols": symbols}
 

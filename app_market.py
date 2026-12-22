@@ -61,7 +61,7 @@ def _chart(prices: pd.Series, ticker: str) -> go.Figure:
 
 def render_market_app() -> None:
     st.markdown("""
-    <div class="hero" style="padding: 2rem 2.3rem;">
+    <div class="hero">
         <div class="eyebrow">MARKET OVERVIEW</div>
         <h1 style="font-family: sans-serif; font-size: 2rem; font-weight: 700;">市場看盤</h1>
         <p>掌握資產池的每日收盤表現，從走勢認識市場。</p>
@@ -107,6 +107,7 @@ def render_market_app() -> None:
     st.caption(f"資料來源：{snapshot.source}　｜　最新收盤日：{as_of}　｜　資料讀取時間：{fetched}")
 
     st.subheader("資產走勢")
+    st.caption("選擇標的與期間，查看價格變化。")
     ticker_column, period_column = st.columns([3, 2])
     with ticker_column:
         ticker = st.selectbox(
@@ -120,13 +121,13 @@ def render_market_app() -> None:
     selected = series.loc[series.index >= series.index[-1] - pd.DateOffset(months=_PERIODS[period])]
     daily_change = series.iloc[-1] / series.iloc[-2] - 1
     period_change = selected.iloc[-1] / selected.iloc[0] - 1
-    cards = st.columns(4)
+    cards = st.columns(3)
     cards[0].metric("最新還原收盤價", f"${series.iloc[-1]:,.2f}")
     cards[1].metric("較前一交易日", f"{daily_change:+.2%}")
     cards[2].metric("所選期間漲跌", f"{period_change:+.2%}")
-    cards[3].metric("所選期間收盤價範圍", f"${selected.min():,.2f} – ${selected.max():,.2f}")
-    st.caption(f"區間漲跌由 {selected.index[0]:%Y-%m-%d} 至 {selected.index[-1]:%Y-%m-%d} 的收盤價計算。")
     st.plotly_chart(_chart(selected, ticker), width="stretch", config={"displayModeBar": False}, key="market_chart")
+    st.caption(f"{selected.index[0]:%Y-%m-%d} 至 {selected.index[-1]:%Y-%m-%d}｜"
+               f"區間收盤價 ${selected.min():,.2f} – ${selected.max():,.2f}")
 
     st.subheader("預設資產池")
     returns = close.iloc[-1] / close.iloc[-2] - 1

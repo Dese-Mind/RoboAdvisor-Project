@@ -284,11 +284,19 @@ def render_kyc(cgu_url: str, cgu_model: str, cgu_api_key: str,
         f'<span>投資計畫將依您的財務狀況調整</span></div>',
         unsafe_allow_html=True,
     )
-    st.button(
-        "將我的投資畫像帶入稽核端回測", key="client_transfer_to_audit",
-        on_click=transfer_profile_to_audit, args=(profile,),
-        help="僅在目前使用期間傳遞投資畫像，不傳遞問卷原始答案或帳戶資料。",
-    )
+    def go_to_advice() -> None:
+        st.session_state["client_steps"] = ADVICE_TAB
+
+    next_step, audit_step = st.columns([1, 1])
+    with next_step:
+        st.button("下一步｜產生投資建議 →", type="primary", key="client_to_advice",
+                  on_click=go_to_advice, width="stretch")
+    with audit_step:
+        st.button(
+            "將投資畫像帶入稽核端", key="client_transfer_to_audit", width="stretch",
+            on_click=transfer_profile_to_audit, args=(profile,),
+            help="僅在目前使用期間傳遞投資畫像，不傳遞問卷原始答案或帳戶資料。",
+        )
 
     need_notes = {
         "cashflow_funded": "最後一筆月投入已涵蓋目標。",
@@ -1015,10 +1023,11 @@ def render_client_app() -> None:
         st.session_state[f"privacy_delete_confirm_{reset_scope}"] = False
     if st.session_state.pop("privacy_deleted", False):
         st.success("已刪除所選本機資料，並清除相關畫面快取。")
-    privacy_controls()
-    if RECORD_PATH.is_file():
-        st.button("載入上次健檢與建議紀錄", key="client_restore_records", on_click=restore_client_records,
-                  help="包含本機 JSON 內的問卷回答、風險畫像與配置快照。")
+    with st.sidebar:
+        privacy_controls()
+        if RECORD_PATH.is_file():
+            st.button("載入上次健檢與建議紀錄", key="client_restore_records", on_click=restore_client_records,
+                      help="包含本機 JSON 內的問卷回答、風險畫像與配置快照。", width="stretch")
     restore_error = st.session_state.pop("client_restore_error", None)
     if restore_error:
         st.warning(f"無法載入本機紀錄。{restore_error}")
@@ -1028,10 +1037,12 @@ def render_client_app() -> None:
     tabs = st.tabs(("① 財務健檢", ADVICE_TAB, "③ 我的投資帳戶"),
                    key="client_steps", on_change="rerun")
     with tabs[0]:
+        st.caption("先了解您的目標與財務狀況，再依風險承受度建立投資計畫。")
         profile = render_kyc(cgu_url, cgu_model, cgu_key, ollama_url, ollama_model, allow_ollama)
 
     with tabs[1]:
         st.header("為您準備的投資計畫")
+        st.caption("依照健檢結果與市場資料產生配置；一般使用者可直接使用預設設定。")
         st.session_state.setdefault("client_assets", DEFAULT_ASSETS)
         st.session_state["client_assets_widget"] = ", ".join(st.session_state["client_assets"])
 
@@ -1039,11 +1050,12 @@ def render_client_app() -> None:
             value = st.session_state["client_assets_widget"]
             st.session_state["client_assets"] = parse_symbols(value)
 
-        with st.expander("進階設定：自訂投資標的池", expanded=False):
+        with st.popover("進階設定｜標的、行情與模型", width="stretch"):
+            st.markdown("**投資標的池**")
             st.text_input("投資標的", key="client_assets_widget", on_change=save_assets,
                           help="輸入 Yahoo Finance 代號，以逗號分隔。")
             st.caption("未辨識的代號會以股票類資產處理。")
-        with st.expander("進階設定：行情資料", expanded=False):
+            st.markdown("**行情資料**")
             def change_market_source() -> None:
                 st.session_state.pop("client_market_error", None)
                 st.session_state.pop("client_basket", None)
@@ -1051,7 +1063,7 @@ def render_client_app() -> None:
             market_source = st.selectbox("行情來源", (YAHOO_SOURCE, SYNTHETIC_SOURCE), key="client_market_source",
                                          on_change=change_market_source)
             st.caption("離線模式使用固定種子合成行情，僅供模擬展示，不可下單。")
-        with st.expander("進階設定：模型訓練期間", expanded=False):
+            st.markdown("**模型訓練期間**")
             training_periods = int(st.number_input(
                 "每次訓練使用的月數", min_value=MIN_MONTHLY_TRAINING_PERIODS,
                 max_value=MAX_MONTHLY_TRAINING_PERIODS, value=DEFAULT_MONTHLY_TRAINING_PERIODS,
@@ -1059,10 +1071,10 @@ def render_client_app() -> None:
                 help="預設 20 個月；增加月數需要更長的共同歷史行情，也可能延長運算時間。",
             ))
             st.caption("這是模型訓練期間，不是投資年限或回測年數。資料不足時請縮短期間或更換歷史較長的標的。")
-        symbols = st.session_state["client_assets"]
-        symbols_valid = valid_symbols(symbols)
-        view = None
-        with st.expander("加入個人市場看法", expanded=False):
+            symbols = st.session_state["client_assets"]
+            symbols_valid = valid_symbols(symbols)
+            view = None
+            st.markdown("**個人市場看法（選填）**")
             if st.checkbox("加入一項個人看法", disabled=not symbols_valid, key="client_use_view") and symbols_valid:
                 ticker = st.selectbox("標的", symbols, key="client_view_ticker")
                 direction = st.selectbox("您的看法", ("看好", "看壞"), key="client_view_direction")
