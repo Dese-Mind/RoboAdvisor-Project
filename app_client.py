@@ -23,7 +23,8 @@ from client_records import (
 )
 from config import (
     AUDIT_CLIENT_PROFILE_OPTION, DEFAULT_ASSETS, DEFAULT_HISTORY_YEARS, DEFAULT_INITIAL_CASH,
-    DEFAULT_MIN_ORDER_VALUE_USD, DEFAULT_RISK_FREE_RATE, DEFENSIVE_ASSET_CLASSES, RISKY_ASSET_CLASSES,
+    DEFAULT_MIN_ORDER_VALUE_USD, DEFAULT_RISK_FREE_RATE, DEFAULT_BACKTEST_YEARS, DEFAULT_TRANSACTION_COST_RATE, TRADING_DAYS,
+    DEFENSIVE_ASSET_CLASSES, RISKY_ASSET_CLASSES,
     KYC_RISK_LIMITS, KYC_VOLATILITY_CAPS, asset_class, parse_symbols, valid_symbols,
 )
 from execution_agent import AccountState, ExecutionError, OrderBasket, RoboExecutionAgent, assess_projected_risk
@@ -499,6 +500,7 @@ def calculate_recommendation(
         "volatility_met": allocation.volatility_limit_met, "ai_enabled": ai_enabled, "model_names": market.model_names,
         "market_source": snapshot.source, "market_updated_at": snapshot.updated_at,
         "market_last_observation": snapshot.close.index[-1].isoformat(),
+        "signal_percentiles": market.signals["S_integrated"].to_dict(),
     }
 
 
@@ -578,6 +580,117 @@ def account_settings() -> RoboExecutionAgent:
     return agent
 
 
+def show_research_summary(
+    result: Recommendation, profile: InvestorProfile, view: PersonalView | None,
+) -> None:
+    """Optional simulations bound to the exact recommendation shown in this session."""
+    if view is not None:
+        st.info("歷史回測目前未納入您的個人市場看法；若要比較該設定，請先取消個人看法並重新產生建議。")
+        can_backtest = False
+    else:
+        can_backtest = bool(result["ai_enabled"])
+        if not can_backtest:
+            st.info("歷史回測採用 AI 配置策略；目前建議未啟用 AI 市場觀點，因此不適用此回測。")
+
+    symbols = tuple(result["weights"])
+    # Results from another profile, quote snapshot or recommendation must never be reused.
+    key = (
+        st.session_state.get("client_profile_completed_at"), tuple(result["weights"].items()),
+        result["as_of"], result["market_source"], result["market_updated_at"],
+        result["ai_enabled"], tuple(result["model_names"]), view,
+    )
+    cutoff = pd.Timestamp(result["market_last_observation"])
+    left, right = st.columns(2)
+    with left:
+        if st.button("查看歷史回測摘要", key="client_run_research_backtest", disabled=not can_backtest,
+                     width="stretch"):
+            st.session_state.pop("client_research_backtest", None)
+            try:
+                from app_audit import backtest, download_market_data
+
+                with st.spinner("正在逐期模擬歷史配置，可能需要數分鐘…"):
+                    snapshot = download_market_data(
+                        DEFAULT_BACKTEST_YEARS, result["market_source"], symbols, cutoff, require_open=False,
+                    )
+                    end = min(snapshot.close.index[-1], cutoff)
+                    data = {"close": snapshot.close.loc[:end], "open": snapshot.open.loc[:end],
+                            "volume": snapshot.volume.loc[:end], "end": end}
+                    settings = {"years": DEFAULT_BACKTEST_YEARS, "frequency": "每月", "execution": "收盤價",
+                                "bps": DEFAULT_TRANSACTION_COST_RATE * 10_000, "mode": "regime"}
+                    tested = backtest(data, profile, settings)
+                st.session_state["client_research_backtest"] = (key, tested, snapshot.source, snapshot.updated_at)
+            except (ValueError, RuntimeError, OSError, ArithmeticError) as error:
+                st.warning(f"無法完成歷史回測：{error}")
+    with right:
+        if st.button("查看危機情境模擬", key="client_run_research_stress", width="stretch"):
+            st.session_state.pop("client_research_stress", None)
+            try:
+                from stress_test_engine import crisis_correlation_stress
+
+                with st.spinner("正在模擬危機情境…"):
+                    snapshot = download_history(symbols, cutoff, result["market_source"])
+                    returns = snapshot.close.loc[:cutoff, list(symbols)].pct_change(fill_method=None).dropna().tail(TRADING_DAYS)
+                    risky = [symbol for symbol in symbols if asset_class(symbol) in RISKY_ASSET_CLASSES]
+                    stress = crisis_correlation_stress(
+                        returns, pd.Series(result["weights"]), risky,
+                        max_volatility=profile.constraints.max_annual_volatility,
+                    )
+                st.session_state["client_research_stress"] = (key, stress, snapshot.source, snapshot.updated_at,
+                                                               returns.index[-1])
+            except (ValueError, RuntimeError, OSError, ArithmeticError) as error:
+                st.warning(f"無法完成危機情境模擬：{error}")
+
+    test_entry = st.session_state.get("client_research_backtest")
+    if can_backtest and test_entry is not None and test_entry[0] == key:
+        _, tested, source, updated = test_entry
+        metrics = tested.metrics.loc["KYC ML-BL"]
+        trades = tested.trades[tested.trades["strategy"] == "KYC ML-BL"]
+        st.markdown("##### 歷史回測摘要")
+        c1, c2, c3, c4 = st.columns(4)
+        c1.metric("累積報酬", f"{metrics['total_return']:+.1%}")
+        c2.metric("最大跌幅", f"{metrics['max_drawdown']:.1%}")
+        c3.metric("模擬成交筆數", f"{len(trades):,}")
+        c4.metric("模擬交易成本", f"${metrics['total_transaction_cost']:,.2f}")
+        updated_at = pd.Timestamp(updated).tz_convert("Asia/Taipei")
+        st.caption(
+            f"{tested.initial_date.date()} 至 {tested.nav.index[-1].date()}｜{source}｜"
+            f"讀取於 {updated_at:%Y-%m-%d %H:%M}（台北）｜模擬本金 US$ {DEFAULT_INITIAL_CASH:,.0f}｜"
+            f"每月檢視、下一交易日收盤成交、單邊成本 {DEFAULT_TRANSACTION_COST_RATE:.2%}。"
+        )
+        st.caption("回測使用目前問卷畫像逐期重新計算配置，與把今日建議權重固定套用歷史行情不同；"
+                   "本次模擬成本不含稅費、匯差及所有真實交易摩擦。")
+        st.caption("最大跌幅為模擬淨值從歷史高點到後續低點的最大跌幅，並非未來損失上限。")
+        if source == SYNTHETIC_SOURCE:
+            st.warning("此回測採用合成行情，結果僅供操作示範，並非真實市場績效。")
+        with st.expander("進階資料：回測淨值走勢", expanded=False):
+            values = pd.concat([
+                pd.Series([DEFAULT_INITIAL_CASH], index=[tested.initial_date]), tested.nav["KYC ML-BL"],
+            ]) / DEFAULT_INITIAL_CASH
+            chart = go.Figure(go.Scatter(x=values.index, y=values, mode="lines", line={"color": "#1B5E4A", "width": 3}))
+            chart.update_layout(template="plotly_white", paper_bgcolor="#FFFFFF", plot_bgcolor="#FFFFFF",
+                                font={"color": "#0F172A"}, height=300, margin={"l": 10, "r": 10, "t": 15, "b": 10},
+                                yaxis_title="模擬淨值（起始為 1）")
+            st.plotly_chart(chart, width="stretch", key="client_research_chart", config={"displayModeBar": False})
+
+    stress_entry = st.session_state.get("client_research_stress")
+    if stress_entry is not None and stress_entry[0] == key:
+        _, stress, source, updated, last_day = stress_entry
+        st.markdown("##### 危機情境模擬")
+        a, b, c = st.columns(3)
+        a.metric("壓力下年化波動", f"{stress.stressed_volatility:.1%}")
+        b.metric("最差 5% 情境平均期末損失", f"{stress.cvar_95:.1%}")
+        c.metric("模擬路徑最大跌幅第 95 百分位", f"{stress.drawdown_p95:.1%}")
+        updated_at = pd.Timestamp(updated).tz_convert("Asia/Taipei")
+        st.caption(f"{source}｜最後行情日 {last_day.date()}｜讀取於 {updated_at:%Y-%m-%d %H:%M}（台北）｜"
+                   f"{stress.horizon_days} 個交易日、{stress.simulations:,} 條模擬路徑。")
+        st.caption("以目前建議權重模擬，假設風險資產波動升至 1.8 倍、彼此相關提高，並假設下跌；"
+                   "每日維持固定權重，未扣交易費用。這些是情境估計，並非最大可能損失。")
+        if source == SYNTHETIC_SOURCE:
+            st.warning("此情境模擬採用合成行情，僅供操作示範。")
+
+    st.caption("研究與模擬用途；歷史回測不代表未來績效，情境模擬不構成投資建議。")
+
+
 def show_recommendation(result: Recommendation, profile: InvestorProfile) -> None:
     """Present the current market context and a plain-language portfolio comparison."""
     if result["market_source"] == SYNTHETIC_SOURCE:
@@ -654,6 +767,15 @@ def show_recommendation(result: Recommendation, profile: InvestorProfile) -> Non
         st.write(" ＋ ".join(result["model_names"]))
         if not result["ai_enabled"]:
             st.caption("此建議未採用上述模型的機器學習觀點。")
+        elif result.get("signal_percentiles"):
+            scores = result["signal_percentiles"]
+            st.write("各標的模型相對排名與建議配置")
+            st.dataframe(pd.DataFrame([
+                {"標的": ticker, "模型相對百分位": f"{scores[ticker]:.0%}", "建議權重": f"{weight:.1%}"}
+                for ticker, weight in result["weights"].items() if ticker in scores
+            ]), hide_index=True, width="stretch")
+            st.caption("百分位僅表示本次資產池內的模型相對排名，不是上漲機率或預期報酬；"
+                       "最終權重另受市場基準、個人觀點及風險限制影響。")
         st.write("稅務與匯率提醒：美股 ETF 現金配息對非美籍投資人通常有 30% 預扣稅；實際稅率依投資人身分與適用稅約而異。系統以美元計價，未含新臺幣換匯匯差。")
 
 
@@ -980,6 +1102,9 @@ def render_client_app() -> None:
             if archived is not None and current is archived.recommendation:
                 st.caption("已載入本機配置快照。執行前需重新檢核歷史行情與帳戶報價。")
             show_recommendation(current, profile)
+            st.subheader("了解歷史表現與投資風險")
+            st.caption("可選擇查看模擬結果；分析不會影響目前配置或執行帳戶。")
+            show_research_summary(current, profile, view)
         elif archived is not None:
             with st.expander("上次儲存的配置建議", expanded=False):
                 st.info("此快照供查閱。請依目前設定重新產生建議，才能設定委託。")

@@ -15,7 +15,7 @@ for package in packages:
     datas += package_data
     binaries += package_binaries
     hiddenimports += package_modules
-sources = ["app.py", "app_client.py", "app_audit.py", "advisor.py", "kyc_wizard.py", "client_records.py", "config.py", "kyc_engine.py", "ml_bl_engine.py",
+sources = ["app.py", "app_client.py", "app_audit.py", "app_market.py", "advisor.py", "kyc_wizard.py", "client_records.py", "config.py", "kyc_engine.py", "ml_bl_engine.py",
            "backtest_engine.py", "stress_test_engine.py", "stress_test_tab.py", "execution_agent.py"]
 analysis = Analysis(
     [str(project / "desktop_app.py")], pathex=[str(project)], binaries=binaries,

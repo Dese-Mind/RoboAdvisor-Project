@@ -1,4 +1,4 @@
-"""首頁與客戶端、稽核端的統一入口。"""
+"""首頁與客戶端、稽核端、市場看盤的統一入口。"""
 
 import streamlit as st
 
@@ -145,16 +145,20 @@ input::placeholder, textarea::placeholder {color: #475569; opacity: 1;}
 .landing-hero h1 {font-family: sans-serif; font-size: clamp(1.8rem, 3.5vw, 2.8rem);
     font-weight: 700; line-height: 1.3; margin: 1.3rem 0 0; overflow-wrap: anywhere;}
 .landing-hero p {max-width: 650px; margin: 1rem auto 0; font-size: 1.02rem; line-height: 1.8;}
-.st-key-home_client, .st-key-home_audit {width: 100%; margin: 0 auto;}
+.st-key-home_client, .st-key-home_secondary {width: 100%; margin: 0 auto;}
 .st-key-home_client {max-width: 470px;}
-.st-key-home_audit {max-width: 420px;}
-.st-key-home_client button, .st-key-home_audit button {white-space: normal; text-align: center;}
+.st-key-home_secondary {max-width: 720px;}
+.st-key-home_client button, .st-key-home_audit button, .st-key-home_market button {
+    white-space: normal; text-align: center;
+}
 .st-key-home_client button {min-height: 3.8rem; padding: .75rem 1rem;
     box-shadow: 0 8px 18px #1B5E4A30; transition: background-color .2s, box-shadow .2s, transform .2s;}
 .st-key-home_client button p {font-size: 1.08rem; font-weight: 700; line-height: 1.5;}
 .st-key-home_client button:hover {box-shadow: 0 11px 24px #1B5E4A40; transform: translateY(-2px);}
-.st-key-home_audit button {min-height: 2.9rem; padding: .55rem 1rem; border-color: #CBD5E1;}
-.st-key-home_audit button p {font-size: .9rem; line-height: 1.5;}
+.st-key-home_audit button, .st-key-home_market button {
+    min-height: 3.25rem; padding: .55rem .8rem; border-color: #CBD5E1;
+}
+.st-key-home_audit button p, .st-key-home_market button p {font-size: .9rem; line-height: 1.5;}
 .landing-features {display: grid; grid-template-columns: repeat(3, minmax(0, 1fr));
     gap: 1rem; margin: 1.8rem 0 1rem;}
 .landing-feature {background: #FFFFFF; color: #0F172A; border: 1px solid #D9E2E8;
@@ -204,10 +208,18 @@ if page == "home":
             "開始使用｜個人財務健檢與 AI 配置", key="home_client", type="primary",
             width="stretch", on_click=navigate, args=("client",),
         )
-        st.button(
-            "進入稽核端｜量化驗證、回測與風控後台", key="home_audit", type="secondary",
-            width="stretch", on_click=navigate, args=("audit",),
-        )
+        with st.container(key="home_secondary"):
+            audit_column, market_column = st.columns(2)
+            with audit_column:
+                st.button(
+                    "進入稽核端｜量化驗證與回測", key="home_audit", type="secondary",
+                    width="stretch", on_click=navigate, args=("audit",),
+                )
+            with market_column:
+                st.button(
+                    "市場看盤｜ETF 行情與走勢", key="home_market", type="secondary",
+                    width="stretch", on_click=navigate, args=("market",),
+                )
         st.markdown("""
         <div class="landing-features">
             <article class="landing-feature">
@@ -248,3 +260,8 @@ elif page == "audit":
         from app_audit import render_audit_app
 
     render_audit_app()
+elif page == "market":
+    with st.spinner("正在載入市場看盤…"):
+        from app_market import render_market_app
+
+    render_market_app()

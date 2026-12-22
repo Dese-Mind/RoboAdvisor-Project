@@ -1,6 +1,6 @@
 # 專案結構與打包說明
 
-- `app.py`：Streamlit 主入口；`app_client.py`、`app_audit.py`、`stress_test_tab.py`：介面與壓力測試分頁。
+- `app.py`：Streamlit 主入口；`app_client.py`、`app_audit.py`、`app_market.py`、`stress_test_tab.py`：客戶端、稽核端、市場看盤與壓力測試介面。
 - `kyc_engine.py`、`ml_bl_engine.py`、`backtest_engine.py`、`stress_test_engine.py`、`execution_agent.py`：核心引擎。
 - `desktop_app.py`、`desktop_app.spec`：桌面啟動器及 PyInstaller 設定。
 - `.streamlit/config.toml`：介面主題；`requirements.txt`：執行所需套件。

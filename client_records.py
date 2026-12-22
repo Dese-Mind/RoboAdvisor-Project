@@ -43,6 +43,7 @@ class RecommendationDetails(TypedDict):
 
 class Recommendation(RecommendationDetails, total=False):
     saved_at: str
+    signal_percentiles: dict[str, float]
 
 
 @dataclass(frozen=True)
@@ -222,6 +223,11 @@ def _restore_advice(data: dict, kyc: KYCRecord) -> AdviceRecord:
         for metric in ("預期年化報酬", "預估年化波動"):
             if not _finite_number(recommendation["metrics"][label][metric]):
                 raise ValueError("配置快照的統計資料無效。")
+    if "signal_percentiles" in recommendation:
+        signals = recommendation["signal_percentiles"]
+        if (not isinstance(signals, dict) or set(signals) != set(symbols)
+                or any(not _finite_number(value) or not 0 <= value <= 1 for value in signals.values())):
+            raise ValueError("配置快照的模型排名無效。")
     for field in ("saved_at", "as_of", "market_updated_at", "market_last_observation"):
         timestamp = datetime.fromisoformat(recommendation[field])
         if field in ("saved_at", "market_updated_at") and timestamp.tzinfo is None:
