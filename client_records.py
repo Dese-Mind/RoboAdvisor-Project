@@ -13,7 +13,7 @@ import sqlite3
 from typing import Iterator, TypedDict
 from uuid import uuid4
 
-from config import valid_symbols
+from config import MAX_MONTHLY_TRAINING_PERIODS, MIN_MONTHLY_TRAINING_PERIODS, valid_symbols
 from execution_agent import _atomic_write
 from kyc_engine import (
     Constraints, ContributionMethod, DebtType, Dependents, FinancialInputs, GoalInputs,
@@ -44,6 +44,7 @@ class RecommendationDetails(TypedDict):
 class Recommendation(RecommendationDetails, total=False):
     saved_at: str
     signal_percentiles: dict[str, float]
+    training_periods: int
 
 
 @dataclass(frozen=True)
@@ -228,6 +229,10 @@ def _restore_advice(data: dict, kyc: KYCRecord) -> AdviceRecord:
         if (not isinstance(signals, dict) or set(signals) != set(symbols)
                 or any(not _finite_number(value) or not 0 <= value <= 1 for value in signals.values())):
             raise ValueError("配置快照的模型排名無效。")
+    if "training_periods" in recommendation:
+        periods = recommendation["training_periods"]
+        if type(periods) is not int or not MIN_MONTHLY_TRAINING_PERIODS <= periods <= MAX_MONTHLY_TRAINING_PERIODS:
+            raise ValueError("配置快照的訓練期數無效。")
     for field in ("saved_at", "as_of", "market_updated_at", "market_last_observation"):
         timestamp = datetime.fromisoformat(recommendation[field])
         if field in ("saved_at", "market_updated_at") and timestamp.tzinfo is None:

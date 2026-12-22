@@ -27,7 +27,7 @@ from threadpoolctl import threadpool_limits
 from config import (
     AssetClass as AssetClass, BOND_PROXIES, DEFAULT_ASSETS as DEFAULT_TICKERS,
     DEFAULT_ASSET_CLASSES as DEFAULT_ASSET_CLASSES, DEFAULT_HISTORY_YEARS,
-    DEFAULT_INTEGRATION_MODE, DEFAULT_RANDOM_SEED, DEFAULT_RISK_FREE_RATE, DEFAULT_TAU,
+    DEFAULT_INTEGRATION_MODE, DEFAULT_MONTHLY_TRAINING_PERIODS, DEFAULT_RANDOM_SEED, DEFAULT_RISK_FREE_RATE, DEFAULT_TAU,
     EQUITY_PROXIES, KYC_RISK_LIMITS, KYC_VOLATILITY_CAPS, MAX_ASSET_CAPS, MAX_DAILY_PRICE_MOVE, MIN_ASSET_WEIGHT,
     QUOTE_MAX_AGE, RISKY_ASSET_CLASSES, TRADING_DAYS as TRADING_DAYS, asset_class, benchmark_weights,
     default_asset_cap,
@@ -65,7 +65,7 @@ class EngineConfig:
     """視窗皆以再平衡期數計算，唯共變異數視窗使用日報酬筆數。"""
 
     frequency: Frequency = "M"
-    training_periods: int = 20
+    training_periods: int = DEFAULT_MONTHLY_TRAINING_PERIODS
     calibration_periods: int = 20
     min_calibration_periods: int = 4
     covariance_days: int = TRADING_DAYS
@@ -94,6 +94,13 @@ class EngineConfig:
     def periods_per_year(self) -> int:
         """月頻為 12，季頻為 4。"""
         return 12 if self.frequency == "M" else 4
+
+
+def required_history_months(config: EngineConfig) -> int:
+    """Include the feature lookback, rolling training and calibration windows."""
+    months_per_period = 12 // config.periods_per_year
+    return max(DEFAULT_HISTORY_YEARS * 12,
+               12 + (config.training_periods + config.calibration_periods + 2) * months_per_period + 2)
 
 
 @dataclass(frozen=True)
@@ -569,7 +576,7 @@ def estimate_market_history(
         estimates[session] = estimate
     if not estimates:
         raise ValueError("所選回測期間內沒有足夠的共同歷史資料完成模型訓練與校準。"
-                         "請縮短回測年數、更換歷史較長的標的，或使用合成行情。")
+                         "請縮短模型訓練期間、更換歷史較長的標的，或使用合成行情示範。")
     return estimates
 
 
@@ -581,7 +588,8 @@ def _estimate_from_panel(
     from sklearn.covariance import LedoitWolf
 
     if current_date not in signals:
-        raise ValueError("最近月／季末的共同資料不足以訓練雙通道模型。請延長歷史資料或縮短訓練視窗。")
+        raise ValueError("最近月／季末的共同資料不足以訓練雙通道模型。"
+                         "請縮短模型訓練期間、更換歷史較長的標的，或使用合成行情示範。")
     calibration = _calibrate(panel, signals, current_date, config)
     daily = panel.daily_returns.loc[:current_date].tail(config.covariance_days)
     if len(daily) < config.covariance_days:
@@ -772,7 +780,7 @@ def estimate_allocation(
     use_ml: bool = True, personal_view: tuple[str, float, float] | None = None,
 ) -> tuple[MarketEstimate, Allocation]:
     """Use the same market window, benchmark and KYC solver in both interfaces."""
-    start = as_of - pd.DateOffset(years=DEFAULT_HISTORY_YEARS)
+    start = as_of - pd.DateOffset(months=required_history_months(config))
     prices = prices.loc[start:as_of]
     volume = None if volume is None else volume.reindex(prices.index)
     with threadpool_limits(limits=1):

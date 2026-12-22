@@ -22,7 +22,8 @@ from client_records import (
     load_records, save_advice, save_kyc,
 )
 from config import (
-    AUDIT_CLIENT_PROFILE_OPTION, DEFAULT_ASSETS, DEFAULT_HISTORY_YEARS, DEFAULT_INITIAL_CASH,
+    AUDIT_CLIENT_PROFILE_OPTION, DEFAULT_ASSETS, DEFAULT_INITIAL_CASH,
+    DEFAULT_MONTHLY_TRAINING_PERIODS, MIN_MONTHLY_TRAINING_PERIODS, MAX_MONTHLY_TRAINING_PERIODS,
     DEFAULT_MIN_ORDER_VALUE_USD, DEFAULT_RISK_FREE_RATE, DEFAULT_BACKTEST_YEARS, DEFAULT_TRANSACTION_COST_RATE, TRADING_DAYS,
     DEFENSIVE_ASSET_CLASSES, RISKY_ASSET_CLASSES,
     KYC_RISK_LIMITS, KYC_VOLATILITY_CAPS, asset_class, parse_symbols, valid_symbols,
@@ -33,8 +34,9 @@ from kyc_engine import (
     CGU_ENDPOINT, CGU_MODELS, GoalType, InvestorProfile, TrafficLight, build_investor_profile,
 )
 from ml_bl_engine import (
-    SYNTHETIC_SOURCE, YAHOO_SOURCE, LiveQuotes, MarketDataError, MarketSnapshot,
+    SYNTHETIC_SOURCE, YAHOO_SOURCE, EngineConfig, LiveQuotes, MarketDataError, MarketSnapshot,
     download_live_quotes, download_market_snapshot, estimate_allocation, latest_us_data_cutoff, market_snapshot,
+    required_history_months,
 )
 
 COLORS = ["#177e75", "#6d92bd", "#e4b86d", "#9e9bcf", "#e68a72", "#7eae91", "#c9a8b2"]
@@ -104,6 +106,9 @@ def restore_client_records() -> None:
         st.session_state["client_assets"] = advice.symbols
         st.session_state["client_ai_enabled"] = advice.recommendation["ai_enabled"]
         st.session_state["client_market_source"] = advice.recommendation["market_source"]
+        st.session_state["client_training_months"] = advice.recommendation.get(
+            "training_periods", DEFAULT_MONTHLY_TRAINING_PERIODS,
+        )
         st.session_state["client_use_view"] = advice.personal_view is not None
         if advice.personal_view is not None:
             ticker, excess, confidence = advice.personal_view
@@ -457,7 +462,10 @@ def render_kyc(cgu_url: str, cgu_model: str, cgu_api_key: str,
 
 
 @st.cache_data(ttl=3600, show_spinner=False)
-def download_history(symbols: tuple[str, ...], cutoff: pd.Timestamp, source: str = YAHOO_SOURCE) -> MarketSnapshot:
+def download_history(
+    symbols: tuple[str, ...], cutoff: pd.Timestamp, source: str = YAHOO_SOURCE,
+    training_periods: int = DEFAULT_MONTHLY_TRAINING_PERIODS,
+) -> MarketSnapshot:
     """Download adjusted daily history through the most recent completed US session."""
     if source == SYNTHETIC_SOURCE:
         from backtest_engine import _offline_data
@@ -467,18 +475,21 @@ def download_history(symbols: tuple[str, ...], cutoff: pd.Timestamp, source: str
         if missing:
             raise MarketDataError("離線合成行情不含：" + "、".join(missing) + "。請改用預設標的池。")
         return market_snapshot(close, opens, volume, symbols, close.index[-1], source, require_open=False)
-    start = cutoff - pd.DateOffset(years=DEFAULT_HISTORY_YEARS)
-    return download_market_snapshot(symbols, start, cutoff)
+    start = cutoff - pd.DateOffset(months=required_history_months(EngineConfig(training_periods=training_periods)))
+    return download_market_snapshot(symbols, start, cutoff, warmup_before=cutoff)
 
 
 def calculate_recommendation(
     symbols: tuple[str, ...], profile: InvestorProfile, ai_enabled: bool,
     view: PersonalView | None, *, cutoff: pd.Timestamp, source: str = YAHOO_SOURCE,
+    training_periods: int = DEFAULT_MONTHLY_TRAINING_PERIODS,
 ) -> Recommendation:
     """Estimate the personal allocation and baseline using the same market model."""
-    snapshot = download_history(symbols, cutoff, source)
+    model = EngineConfig(training_periods=training_periods)
+    snapshot = download_history(symbols, cutoff, source, training_periods)
     market, allocation = estimate_allocation(
-        snapshot.close, profile, volume=snapshot.volume, as_of=snapshot.cutoff, use_ml=ai_enabled, personal_view=view,
+        snapshot.close, profile, volume=snapshot.volume, as_of=snapshot.cutoff, config=model,
+        use_ml=ai_enabled, personal_view=view,
     )
     if (allocation.weights is None or allocation.annual_expected_excess_return is None
             or allocation.annual_volatility is None):
@@ -500,6 +511,7 @@ def calculate_recommendation(
         "volatility_met": allocation.volatility_limit_met, "ai_enabled": ai_enabled, "model_names": market.model_names,
         "market_source": snapshot.source, "market_updated_at": snapshot.updated_at,
         "market_last_observation": snapshot.close.index[-1].isoformat(),
+        "training_periods": training_periods,
         "signal_percentiles": market.signals["S_integrated"].to_dict(),
     }
 
@@ -597,7 +609,7 @@ def show_research_summary(
     key = (
         st.session_state.get("client_profile_completed_at"), tuple(result["weights"].items()),
         result["as_of"], result["market_source"], result["market_updated_at"],
-        result["ai_enabled"], tuple(result["model_names"]), view,
+        result["ai_enabled"], tuple(result["model_names"]), result.get("training_periods", DEFAULT_MONTHLY_TRAINING_PERIODS), view,
     )
     cutoff = pd.Timestamp(result["market_last_observation"])
     left, right = st.columns(2)
@@ -611,12 +623,14 @@ def show_research_summary(
                 with st.spinner("正在逐期模擬歷史配置，可能需要數分鐘…"):
                     snapshot = download_market_data(
                         DEFAULT_BACKTEST_YEARS, result["market_source"], symbols, cutoff, require_open=False,
+                        model=EngineConfig(training_periods=result.get("training_periods", DEFAULT_MONTHLY_TRAINING_PERIODS)),
                     )
                     end = min(snapshot.close.index[-1], cutoff)
                     data = {"close": snapshot.close.loc[:end], "open": snapshot.open.loc[:end],
                             "volume": snapshot.volume.loc[:end], "end": end}
                     settings = {"years": DEFAULT_BACKTEST_YEARS, "frequency": "每月", "execution": "收盤價",
-                                "bps": DEFAULT_TRANSACTION_COST_RATE * 10_000, "mode": "regime"}
+                                "bps": DEFAULT_TRANSACTION_COST_RATE * 10_000, "mode": "regime",
+                                "training_periods": result.get("training_periods", DEFAULT_MONTHLY_TRAINING_PERIODS)}
                     tested = backtest(data, profile, settings)
                 st.session_state["client_research_backtest"] = (key, tested, snapshot.source, snapshot.updated_at)
             except (ValueError, RuntimeError, OSError, ArithmeticError) as error:
@@ -765,6 +779,8 @@ def show_recommendation(result: Recommendation, profile: InvestorProfile) -> Non
             st.caption(f"配置快照儲存於 {saved:%Y-%m-%d %H:%M}（台北）。")
         st.write("實際執行的市場模型")
         st.write(" ＋ ".join(result["model_names"]))
+        st.caption(f"每次訓練使用最近 {result.get('training_periods', DEFAULT_MONTHLY_TRAINING_PERIODS)} 個月的樣本；"
+                   "行情還需額外期間計算指標與校準。")
         if not result["ai_enabled"]:
             st.caption("此建議未採用上述模型的機器學習觀點。")
         elif result.get("signal_percentiles"):
@@ -1035,6 +1051,14 @@ def render_client_app() -> None:
             market_source = st.selectbox("行情來源", (YAHOO_SOURCE, SYNTHETIC_SOURCE), key="client_market_source",
                                          on_change=change_market_source)
             st.caption("離線模式使用固定種子合成行情，僅供模擬展示，不可下單。")
+        with st.expander("進階設定：模型訓練期間", expanded=False):
+            training_periods = int(st.number_input(
+                "每次訓練使用的月數", min_value=MIN_MONTHLY_TRAINING_PERIODS,
+                max_value=MAX_MONTHLY_TRAINING_PERIODS, value=DEFAULT_MONTHLY_TRAINING_PERIODS,
+                step=1, key="client_training_months",
+                help="預設 20 個月；增加月數需要更長的共同歷史行情，也可能延長運算時間。",
+            ))
+            st.caption("這是模型訓練期間，不是投資年限或回測年數。資料不足時請縮短期間或更換歷史較長的標的。")
         symbols = st.session_state["client_assets"]
         symbols_valid = valid_symbols(symbols)
         view = None
@@ -1048,7 +1072,7 @@ def render_client_app() -> None:
         cutoff = latest_us_data_cutoff()
         last_completed_month = (cutoff + pd.Timedelta(days=1)).to_period("M")
         decision_cycle = str(last_completed_month)
-        key = (symbols, ai_enabled, view, profile, decision_cycle, market_source)
+        key = (symbols, ai_enabled, view, profile, decision_cycle, market_source, training_periods)
         if profile is None:
             st.info("先完成財務健檢，讓我們了解您的投資目標。")
         elif not symbols_valid:
@@ -1060,7 +1084,7 @@ def render_client_app() -> None:
             try:
                 with st.spinner("正在分析市場並安排您的投資計畫…"):
                     result = calculate_recommendation(symbols, profile, ai_enabled, view, cutoff=cutoff,
-                                                      source=market_source)
+                                                      source=market_source, training_periods=training_periods)
                 kyc: KYCRecord | None = st.session_state.get("client_kyc_record")
                 if kyc is not None:
                     try:
@@ -1095,8 +1119,9 @@ def render_client_app() -> None:
             current = saved[1]
         elif archived is not None and profile is not None and (
             archived.symbols, archived.recommendation["ai_enabled"], archived.personal_view, archived.decision_cycle,
-            archived.recommendation["market_source"]
-        ) == (symbols, ai_enabled, view, decision_cycle, market_source):
+            archived.recommendation["market_source"],
+            archived.recommendation.get("training_periods", DEFAULT_MONTHLY_TRAINING_PERIODS),
+        ) == (symbols, ai_enabled, view, decision_cycle, market_source, training_periods):
             current = archived.recommendation
         if current is not None:
             if archived is not None and current is archived.recommendation:

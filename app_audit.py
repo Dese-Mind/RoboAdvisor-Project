@@ -10,7 +10,9 @@ import streamlit as st
 
 from backtest_engine import BacktestConfig, BacktestResult, _offline_data, run_backtest
 from config import (
-    AUDIT_CLIENT_PROFILE_OPTION, DEFAULT_ASSETS, DEFAULT_BACKTEST_YEARS, DEFAULT_HISTORY_YEARS, DEFAULT_INITIAL_CASH,
+    AUDIT_CLIENT_PROFILE_OPTION, DEFAULT_ASSETS, DEFAULT_BACKTEST_YEARS, DEFAULT_INITIAL_CASH,
+    DEFAULT_MONTHLY_TRAINING_PERIODS, DEFAULT_QUARTERLY_TRAINING_PERIODS,
+    MIN_MONTHLY_TRAINING_PERIODS, MAX_MONTHLY_TRAINING_PERIODS,
     DEFAULT_RANDOM_SEED, DEFAULT_RISK_FREE_RATE, DEFAULT_TAU, DEFAULT_TRANSACTION_COST_RATE,
     RISKY_ASSET_CLASSES, TRADING_DAYS, asset_class, parse_symbols, valid_symbols,
 )
@@ -22,6 +24,7 @@ from kyc_engine import (
 from ml_bl_engine import (
     Allocation, EngineConfig, MarketDataError, MarketEstimate, MarketSnapshot, SYNTHETIC_SOURCE,
     YAHOO_SOURCE, download_market_snapshot, estimate_allocation, latest_us_data_cutoff, market_snapshot,
+    required_history_months,
 )
 
 COLORS = {"Benchmark": "#8291a7", "KYC MVO": "#4d71cf", "KYC ML-BL": "#11a397"}
@@ -93,6 +96,20 @@ def settings_sidebar() -> dict[str, Any]:
             help="回測起點之前也需要足夠行情訓練模型；歷史不足時將顯示較短的實際回測期間。",
         ))
         frequency = st.selectbox("再平衡頻率", ("每月", "每季"))
+        if frequency == "每月":
+            training_periods = int(st.number_input(
+                "模型訓練期間（月）", min_value=MIN_MONTHLY_TRAINING_PERIODS,
+                max_value=MAX_MONTHLY_TRAINING_PERIODS, value=DEFAULT_MONTHLY_TRAINING_PERIODS,
+                step=1, key="audit_training_months",
+                help="每個決策日使用最近指定月數訓練，與回測年數不同。",
+            ))
+        else:
+            training_periods = int(st.number_input(
+                "模型訓練期間（季）", min_value=4, max_value=40,
+                value=DEFAULT_QUARTERLY_TRAINING_PERIODS, step=1, key="audit_training_quarters",
+                help="每季為一期；每個決策日使用最近指定季數訓練。",
+            ))
+        st.caption("訓練時間越長，需要越多共同歷史行情；不足時請縮短訓練期間或更換歷史較長的標的。")
         execution = st.selectbox("成交價格基準", ("收盤價", "隔日開盤價"))
         bps = float(st.number_input("單邊交易成本（bps）", min_value=0.0, max_value=1000.0,
                                     value=DEFAULT_TRANSACTION_COST_RATE * 10_000, step=1.0))
@@ -106,21 +123,23 @@ def settings_sidebar() -> dict[str, Any]:
             st.stop()
         st.caption(f"初始本金 US$ {DEFAULT_INITIAL_CASH:,.0f}｜Rf {DEFAULT_RISK_FREE_RATE:.0%}｜"
                    f"τ {DEFAULT_TAU:g}｜隨機種子 {DEFAULT_RANDOM_SEED}")
-    return {"preset": preset, "years": years, "frequency": frequency, "execution": execution,
+    return {"preset": preset, "years": years, "frequency": frequency, "training_periods": training_periods, "execution": execution,
             "bps": bps, "mode": MODES[mode], "source": source, "symbols": symbols}
 
 
 def engine_config(settings: dict[str, Any], tau: float = DEFAULT_TAU) -> EngineConfig:
-    """月頻使用 20 期訓練，季頻使用 10 期訓練和 6 期校準。"""
+    """Build a consistent model for current estimates and historical backtests."""
     if settings["frequency"] == "每季":
-        return EngineConfig(frequency="Q", training_periods=10, calibration_periods=6,
+        return EngineConfig(frequency="Q", training_periods=settings.get("training_periods", DEFAULT_QUARTERLY_TRAINING_PERIODS), calibration_periods=6,
                             integration_mode=settings["mode"], tau=tau)
-    return EngineConfig(integration_mode=settings["mode"], tau=tau)
+    return EngineConfig(training_periods=settings.get("training_periods", DEFAULT_MONTHLY_TRAINING_PERIODS),
+                        integration_mode=settings["mode"], tau=tau)
 
 
 @st.cache_data(ttl=3600, show_spinner=False)
 def download_market_data(
     years: int, source: str, symbols: tuple[str, ...], cutoff: pd.Timestamp | None, *, require_open: bool,
+    model: EngineConfig = EngineConfig(),
 ) -> MarketSnapshot:
     """下載同調整基準的開收盤和成交量，或產生固定種子行情。"""
     if source == SYNTHETIC_SOURCE:
@@ -131,10 +150,10 @@ def download_market_data(
         return market_snapshot(close, opens, volume, symbols, close.index[-1], source, require_open=require_open)
     if cutoff is None:
         raise ValueError("Yahoo Finance 行情須指定截止日。")
-    start = cutoff - pd.DateOffset(years=years + DEFAULT_HISTORY_YEARS - 1, months=1)
+    start = cutoff - pd.DateOffset(years=years, months=required_history_months(model) + 1)
     return download_market_snapshot(
         symbols, start, cutoff, require_open=require_open,
-        warmup_before=cutoff - pd.DateOffset(years=DEFAULT_HISTORY_YEARS),
+        warmup_before=cutoff,
     )
 
 
@@ -194,6 +213,7 @@ def show_estimate(estimate: MarketEstimate, allocation: Allocation, model: Engin
     d.metric("OLS β（每期）", f"{estimate.calibration.beta_period:.6f}")
     st.caption(
         f"模型決策期 {estimate.as_of.date()}｜最後可用收盤 {estimate.last_price_date.date()}｜"
+        f"訓練視窗 {model.training_periods} {'個月' if model.frequency == 'M' else '季'}｜"
         f"已結算校準 {estimate.calibration.periods} 期、"
         f"{estimate.calibration.observations} 筆｜{model.integration_mode}"
     )
@@ -343,7 +363,7 @@ def render_audit_app() -> None:
                     cutoff = latest_us_data_cutoff() if settings["source"] == YAHOO_SOURCE else None
                     snapshot = download_market_data(
                         settings["years"], settings["source"], settings["symbols"], cutoff,
-                        require_open=settings["execution"] == "隔日開盤價",
+                        require_open=settings["execution"] == "隔日開盤價", model=model,
                     )
                     data = {"close": snapshot.close, "open": snapshot.open, "volume": snapshot.volume,
                             "end": snapshot.cutoff, "source": snapshot.source, "updated_at": snapshot.updated_at}
