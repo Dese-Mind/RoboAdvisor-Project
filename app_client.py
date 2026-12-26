@@ -18,7 +18,7 @@ import streamlit as st
 
 from advisor import DISCLAIMER, OLLAMA_MODEL, OLLAMA_URL, AdvisorResult, explain, rule_advice
 from client_records import (
-    RECORD_FILENAME, AdviceRecord, KYCRecord, PersonalView, Recommendation, delete_kyc_records,
+    RECORD_FILENAME, AdviceRecord, KYCRecord, PersonalViews, Recommendation, delete_kyc_records,
     load_records, save_advice, save_kyc,
 )
 from config import (
@@ -109,13 +109,10 @@ def restore_client_records() -> None:
         st.session_state["client_training_months"] = advice.recommendation.get(
             "training_periods", DEFAULT_MONTHLY_TRAINING_PERIODS,
         )
-        st.session_state["client_use_view"] = advice.personal_view is not None
-        if advice.personal_view is not None:
-            ticker, excess, confidence = advice.personal_view
-            st.session_state["client_view_ticker"] = ticker
-            st.session_state["client_view_direction"] = "看好" if excess > 0 else "看壞"
-            st.session_state["client_view_magnitude"] = round(abs(excess) * 100)
-            st.session_state["client_view_confidence"] = round(confidence * 100)
+        st.session_state["client_view_symbols"] = [row[0] for row in (advice.personal_view or ())]
+        for ticker, excess, confidence in advice.personal_view or ():
+            st.session_state[f"client_view_return_{ticker}"] = round(excess * 100, 2)
+            st.session_state[f"client_view_confidence_{ticker}"] = round(confidence * 100, 2)
         # Show the saved result, but require current settings and fresh prices for execution.
         st.session_state["client_archived_recommendation"] = advice
         st.session_state["client_steps"] = ADVICE_TAB
@@ -489,7 +486,7 @@ def download_history(
 
 def calculate_recommendation(
     symbols: tuple[str, ...], profile: InvestorProfile, ai_enabled: bool,
-    view: PersonalView | None, *, cutoff: pd.Timestamp, source: str = YAHOO_SOURCE,
+    view: PersonalViews | None, *, cutoff: pd.Timestamp, source: str = YAHOO_SOURCE,
     training_periods: int = DEFAULT_MONTHLY_TRAINING_PERIODS,
 ) -> Recommendation:
     """Estimate the personal allocation and baseline using the same market model."""
@@ -513,15 +510,17 @@ def calculate_recommendation(
             "預估年化波動": math.sqrt(max(0.0, float(baseline @ market.covariance @ baseline))),
         },
     }
-    return {
+    recommendation = {
         "weights": allocation.weights.to_dict(), "metrics": metrics, "regime": market.regime,
         "as_of": market.last_price_date.isoformat(), "fallback": allocation.message if allocation.status != "optimal" else "",
         "volatility_met": allocation.volatility_limit_met, "ai_enabled": ai_enabled, "model_names": market.model_names,
         "market_source": snapshot.source, "market_updated_at": snapshot.updated_at,
         "market_last_observation": snapshot.close.index[-1].isoformat(),
         "training_periods": training_periods,
-        "signal_percentiles": market.signals["S_integrated"].to_dict(),
     }
+    if ai_enabled:
+        recommendation["signal_percentiles"] = market.signals["S_integrated"].to_dict()
+    return recommendation
 
 
 
@@ -601,16 +600,12 @@ def account_settings() -> RoboExecutionAgent:
 
 
 def show_research_summary(
-    result: Recommendation, profile: InvestorProfile, view: PersonalView | None,
+    result: Recommendation, profile: InvestorProfile, view: PersonalViews | None,
 ) -> None:
     """Optional simulations bound to the exact recommendation shown in this session."""
-    if view is not None:
-        st.info("歷史回測目前未納入您的個人市場看法；若要比較該設定，請先取消個人看法並重新產生建議。")
-        can_backtest = False
-    else:
-        can_backtest = bool(result["ai_enabled"])
-        if not can_backtest:
-            st.info("歷史回測採用 AI 配置策略；目前建議未啟用 AI 市場觀點，因此不適用此回測。")
+    can_backtest = True
+    if view is not None or not result["ai_enabled"]:
+        st.info("歷史回測使用 AI 配置策略，未納入目前的個人市場看法；結果可能與目前建議不同。")
 
     symbols = tuple(result["weights"])
     # Results from another profile, quote snapshot or recommendation must never be reused.
@@ -650,7 +645,8 @@ def show_research_summary(
                 from stress_test_engine import crisis_correlation_stress
 
                 with st.spinner("正在模擬危機情境…"):
-                    snapshot = download_history(symbols, cutoff, result["market_source"])
+                    snapshot = download_history(symbols, cutoff, result["market_source"],
+                                                result.get("training_periods", DEFAULT_MONTHLY_TRAINING_PERIODS))
                     returns = snapshot.close.loc[:cutoff, list(symbols)].pct_change(fill_method=None).dropna().tail(TRADING_DAYS)
                     risky = [symbol for symbol in symbols if asset_class(symbol) in RISKY_ASSET_CLASSES]
                     stress = crisis_correlation_stress(
@@ -667,7 +663,7 @@ def show_research_summary(
         _, tested, source, updated = test_entry
         metrics = tested.metrics.loc["KYC ML-BL"]
         trades = tested.trades[tested.trades["strategy"] == "KYC ML-BL"]
-        st.markdown("##### 歷史回測摘要")
+        st.markdown("##### AI 配置歷史回測摘要")
         c1, c2, c3, c4 = st.columns(4)
         c1.metric("累積報酬", f"{metrics['total_return']:+.1%}")
         c2.metric("最大跌幅", f"{metrics['max_drawdown']:.1%}")
@@ -785,13 +781,14 @@ def show_recommendation(result: Recommendation, profile: InvestorProfile) -> Non
         if "saved_at" in result:
             saved = pd.Timestamp(result["saved_at"]).tz_convert("Asia/Taipei")
             st.caption(f"配置快照儲存於 {saved:%Y-%m-%d %H:%M}（台北）。")
-        st.write("實際執行的市場模型")
-        st.write(" ＋ ".join(result["model_names"]))
-        st.caption(f"每次訓練使用最近 {result.get('training_periods', DEFAULT_MONTHLY_TRAINING_PERIODS)} 個月的樣本；"
-                   "行情還需額外期間計算指標與校準。")
         if not result["ai_enabled"]:
-            st.caption("此建議未採用上述模型的機器學習觀點。")
-        elif result.get("signal_percentiles"):
+            st.caption("本次未啟用 AI 市場觀點。")
+        else:
+            st.write("實際執行的市場模型")
+            st.write(" ＋ ".join(result["model_names"]))
+            st.caption(f"每次訓練使用最近 {result.get('training_periods', DEFAULT_MONTHLY_TRAINING_PERIODS)} 個月的樣本；"
+                       "行情還需額外期間計算指標與校準。")
+        if result["ai_enabled"] and result.get("signal_percentiles"):
             scores = result["signal_percentiles"]
             st.write("各標的模型相對排名與建議配置")
             st.dataframe(pd.DataFrame([
@@ -822,7 +819,10 @@ def show_account(
                 history = download_history(symbols, cutoff)
                 if history.close.index[-1] < pd.Timestamp(result["market_last_observation"]):
                     raise MarketDataError(f"{history.source} 回傳的歷史行情早於配置快照，請稍後更新報價。")
-                st.session_state["client_last_quotes"] = (quote_key, download_live_quotes(symbols), history.close)
+                live_quotes = download_live_quotes(symbols)
+                if agent.mode == "alpaca" and any(currency != "USD" for currency in (live_quotes.currencies or {}).values()):
+                    raise MarketDataError("Alpaca Paper 美股帳戶僅支援美元標的，請改用本機模擬帳戶查看外幣標的。")
+                st.session_state["client_last_quotes"] = (quote_key, live_quotes, history.close)
             st.session_state.pop("client_quote_error", None)
         except (ValueError, RuntimeError, OSError) as error:
             st.session_state["client_quote_error"] = (quote_scope, str(error))
@@ -863,6 +863,8 @@ def show_account(
         updated = pd.Timestamp(quote.updated_at).tz_convert("Asia/Taipei")
         st.caption(f"報價來源 {quote.source}｜更新 {updated:%Y-%m-%d %H:%M:%S}（台北）。"
                    "採最新可取得的 1 分鐘價格，可能延遲。")
+        if quote.currencies and any(currency != "USD" for currency in quote.currencies.values()):
+            st.caption("外幣報價已依即時匯率換算為美元；本機模擬使用換算後價格。")
     if rows:
         st.dataframe(pd.DataFrame(rows), hide_index=True, width="stretch")
     elif not state.positions:
@@ -1055,6 +1057,7 @@ def render_client_app() -> None:
             st.text_input("投資標的", key="client_assets_widget", on_change=save_assets,
                           help="輸入 Yahoo Finance 代號，以逗號分隔。")
             st.caption("未辨識的代號會以股票類資產處理。")
+            st.caption("配置與本機模擬帳戶以美元計價；外幣標的以 Yahoo 匯率換算。")
             st.markdown("**行情資料**")
             def change_market_source() -> None:
                 st.session_state.pop("client_market_error", None)
@@ -1073,14 +1076,47 @@ def render_client_app() -> None:
             st.caption("這是模型訓練期間，不是投資年限或回測年數。資料不足時請縮短期間或更換歷史較長的標的。")
             symbols = st.session_state["client_assets"]
             symbols_valid = valid_symbols(symbols)
-            view = None
             st.markdown("**個人市場看法（選填）**")
-            if st.checkbox("加入一項個人看法", disabled=not symbols_valid, key="client_use_view") and symbols_valid:
-                ticker = st.selectbox("標的", symbols, key="client_view_ticker")
-                direction = st.selectbox("您的看法", ("看好", "看壞"), key="client_view_direction")
-                magnitude = st.slider("預期年化超額報酬幅度", 1, 30, 5, format="%d%%", key="client_view_magnitude") / 100
-                confidence = st.slider("信心水準", 10, 95, 50, step=5, format="%d%%", key="client_view_confidence") / 100
-                view = (ticker, magnitude if direction == "看好" else -magnitude, confidence)
+            st.caption("可對多個標的設定看法。新增的代碼也會加入投資標的池，並參與配置計算。")
+
+            def add_view_symbol() -> None:
+                entered = parse_symbols(st.session_state.get("client_new_view_symbol", ""))
+                if len(entered) != 1 or not valid_symbols((entered[0], "SPY")):
+                    st.session_state["client_view_symbol_error"] = "請輸入一個有效的 Yahoo Finance 股票或 ETF 代碼，例如 AAPL 或 0050.TW。"
+                    return
+                ticker = entered[0]
+                st.session_state["client_assets"] = tuple(dict.fromkeys((*st.session_state["client_assets"], ticker)))
+                st.session_state["client_assets_widget"] = ", ".join(st.session_state["client_assets"])
+                selected = st.session_state.get("client_view_symbols", [])
+                st.session_state["client_view_symbols"] = list(dict.fromkeys((*selected, ticker)))
+                st.session_state["client_new_view_symbol"] = ""
+                st.session_state.pop("client_view_symbol_error", None)
+
+            new_symbol, add_symbol = st.columns([3, 1], vertical_alignment="bottom")
+            with new_symbol:
+                st.text_input("新增標的代碼", key="client_new_view_symbol", placeholder="例如 AAPL、0050.TW")
+            with add_symbol:
+                st.button("加入標的", key="client_add_view_symbol", on_click=add_view_symbol, width="stretch")
+            if st.session_state.get("client_view_symbol_error"):
+                st.warning(st.session_state["client_view_symbol_error"])
+            st.session_state["client_view_symbols"] = [
+                ticker for ticker in st.session_state.get("client_view_symbols", []) if ticker in symbols
+            ]
+            selected_views = st.multiselect("設定看法的標的", symbols, key="client_view_symbols")
+            view_rows = []
+            for ticker in selected_views:
+                with st.container(border=True):
+                    st.markdown(f"**{ticker}**")
+                    return_col, confidence_col = st.columns(2)
+                    with return_col:
+                        annual = st.number_input("預期年化超額報酬（%）", min_value=-100.0, max_value=100.0,
+                                                 value=5.0, step=1.0, key=f"client_view_return_{ticker}",
+                                                 help="相對現金的年化報酬；負值表示看壞。") / 100
+                    with confidence_col:
+                        confidence = st.number_input("信心水準（%）", min_value=1.0, max_value=99.0,
+                                                     value=50.0, step=1.0, key=f"client_view_confidence_{ticker}") / 100
+                    view_rows.append((ticker, annual, confidence))
+            view = tuple(view_rows) or None
         cutoff = latest_us_data_cutoff()
         last_completed_month = (cutoff + pd.Timedelta(days=1)).to_period("M")
         decision_cycle = str(last_completed_month)

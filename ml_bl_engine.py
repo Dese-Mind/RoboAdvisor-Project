@@ -140,7 +140,7 @@ class MarketEstimate:
     risk_on_proxy: str
     model_names: tuple[str, str]
     signals: pd.DataFrame
-    calibration: Calibration
+    calibration: Calibration | None
     covariance: pd.DataFrame
     market_weights: pd.Series
     prior: pd.Series
@@ -512,6 +512,7 @@ def estimate_market(
     market_weights: Mapping[str, float] | pd.Series | None = None,
     equity_proxy: str | None = None, bond_proxy: str | None = None, user_views: ViewSet | None = None,
     as_of: str | date | pd.Timestamp | None = None, config: EngineConfig = EngineConfig(),
+    use_ml: bool = True,
 ) -> MarketEstimate:
     """以最近完成的月／季末估計市場。as_of 後的輸入資料不參與模型。
 
@@ -520,8 +521,9 @@ def estimate_market(
     """
     panel = _prepare_panel(prices, volume, universe, config, as_of, risk_free_rate, equity_proxy, bond_proxy)
     current_date = panel.targets.index[-1]
-    signals, models = _rolling_signals(panel, config)
-    return _estimate_from_panel(panel, current_date, signals, models, market_weights, user_views, config)
+    signals, models = _rolling_signals(panel, config) if use_ml else ({}, ("未啟用", "未啟用"))
+    return _estimate_from_panel(panel, current_date, signals, models, market_weights, user_views, config,
+                                use_ml=use_ml)
 
 
 def estimate_market_history(
@@ -583,14 +585,14 @@ def estimate_market_history(
 def _estimate_from_panel(
     panel: _Panel, current_date: pd.Timestamp, signals: dict[pd.Timestamp, pd.DataFrame],
     models: tuple[str, str], market_weights: Mapping[str, float] | pd.Series | None,
-    user_views: ViewSet | None, config: EngineConfig,
+    user_views: ViewSet | None, config: EngineConfig, *, use_ml: bool = True,
 ) -> MarketEstimate:
     from sklearn.covariance import LedoitWolf
 
-    if current_date not in signals:
+    if use_ml and current_date not in signals:
         raise ValueError("最近月／季末的共同資料不足以訓練雙通道模型。"
                          "請縮短模型訓練期間、更換歷史較長的標的，或使用合成行情示範。")
-    calibration = _calibrate(panel, signals, current_date, config)
+    calibration = _calibrate(panel, signals, current_date, config) if use_ml else None
     daily = panel.daily_returns.loc[:current_date].tail(config.covariance_days)
     if len(daily) < config.covariance_days:
         raise ValueError("有效日報酬不足以估計指定的共變異數視窗。")
@@ -599,13 +601,14 @@ def _estimate_from_panel(
     covariance = pd.DataFrame(sigma, index=assets, columns=assets)
     weights = resolve_market_weights(assets, market_weights)
     prior = (config.delta_market * covariance @ weights).rename("市場先驗年化超額報酬")
-    posterior = black_litterman_posterior(prior, covariance, calibration.views, user_views, tau=config.tau)
+    posterior = (black_litterman_posterior(prior, covariance, calibration.views, user_views, tau=config.tau)
+                 if calibration is not None else prior.copy())
     volatility = float(panel.volatility.loc[current_date])
     cutoff = panel.cutoff.loc[current_date]
     threshold = float(cutoff) if pd.notna(cutoff) else None
     regime: Regime = "High Vol" if threshold is not None and volatility > threshold else "Low Vol"
     return MarketEstimate(current_date, daily.index[-1], regime, volatility, threshold,
-                          panel.risk_on_proxy, models, signals[current_date], calibration,
+                          panel.risk_on_proxy, models, signals[current_date] if use_ml else pd.DataFrame(), calibration,
                           covariance, weights, prior, posterior)
 
 
@@ -777,24 +780,34 @@ def optimize_portfolio(
 def estimate_allocation(
     prices: pd.DataFrame, profile: ProfileLike | Mapping[str, object], *,
     volume: pd.DataFrame | None, as_of: pd.Timestamp, config: EngineConfig = EngineConfig(),
-    use_ml: bool = True, personal_view: tuple[str, float, float] | None = None,
+    use_ml: bool = True,
+    personal_view: tuple[str, float, float] | tuple[tuple[str, float, float], ...] | None = None,
 ) -> tuple[MarketEstimate, Allocation]:
     """Use the same market window, benchmark and KYC solver in both interfaces."""
     start = as_of - pd.DateOffset(months=required_history_months(config))
     prices = prices.loc[start:as_of]
     volume = None if volume is None else volume.reindex(prices.index)
     with threadpool_limits(limits=1):
-        market = estimate_market(prices, volume=volume, as_of=as_of, config=config)
+        market = estimate_market(prices, volume=volume, as_of=as_of, config=config, use_ml=use_ml)
         expected = market.posterior if use_ml else market.prior
         if personal_view is not None:
-            ticker, annual_excess, confidence = personal_view
-            if ticker not in market.covariance.columns or not 0 < confidence < 1:
-                raise ValueError("個人觀點須使用資產池內的標的，且信心水準須介於 0 與 100% 之間。")
-            p = pd.DataFrame(0.0, index=[0], columns=market.covariance.columns)
-            p.loc[0, ticker] = 1.0
-            noise = config.tau * market.covariance.loc[ticker, ticker] * (1 - confidence) / confidence
-            view = ViewSet(p, np.array([annual_excess]), np.array([[max(noise, 1e-12)]]))
-            ml_views = market.calibration.views if use_ml else view
+            if not personal_view:
+                raise ValueError("個人觀點不可為空。")
+            views = (personal_view,) if isinstance(personal_view[0], str) else personal_view
+            p = pd.DataFrame(0.0, index=range(len(views)), columns=market.covariance.columns)
+            forecasts, noise_values, seen = [], [], set()
+            for index, (ticker, annual_excess, confidence) in enumerate(views):
+                if (ticker not in market.covariance.columns or ticker in seen
+                        or not math.isfinite(annual_excess) or not math.isfinite(confidence)
+                        or not 0 < confidence < 1):
+                    raise ValueError("個人觀點須使用資產池內不同的標的，報酬須為有限數值，信心水準須介於 0 與 100% 之間。")
+                seen.add(ticker)
+                p.loc[index, ticker] = 1.0
+                forecasts.append(annual_excess)
+                noise = config.tau * market.covariance.loc[ticker, ticker] * (1 - confidence) / confidence
+                noise_values.append(max(noise, 1e-12))
+            view = ViewSet(p, np.array(forecasts), np.diag(noise_values))
+            ml_views = market.calibration.views if market.calibration is not None else view
             expected = black_litterman_posterior(
                 market.prior, market.covariance, ml_views, view if use_ml else None, tau=config.tau,
             )
@@ -824,6 +837,58 @@ class MarketSnapshot:
     cutoff: pd.Timestamp
     source: str
     updated_at: str
+
+
+@lru_cache(maxsize=256)
+def _currency(symbol: str) -> tuple[str, float]:
+    """Return the trading currency and price-unit multiplier from Yahoo metadata."""
+    import yfinance as yf
+
+    try:
+        currency = yf.Ticker(symbol).get_info().get("currency")
+    except Exception as error:
+        raise MarketDataError(f"無法確認 {symbol} 的交易幣別，請稍後重試。") from error
+    if not isinstance(currency, str) or not currency:
+        raise MarketDataError(f"無法確認 {symbol} 的交易幣別，請稍後重試。")
+    if currency == "GBp":
+        return "GBP", 0.01
+    if len(currency) != 3 or not currency.isascii() or not currency.isalpha():
+        raise MarketDataError(f"{symbol} 的交易幣別 {currency} 無法辨識。")
+    return currency.upper(), 1.0
+
+
+def _exchange_rates(currency: str, start: pd.Timestamp, cutoff: pd.Timestamp) -> pd.DataFrame:
+    """Read units of USD per unit of currency for historical conversion."""
+    import yfinance as yf
+
+    symbol = f"{currency}USD=X"
+    try:
+        raw = yf.download(symbol, start=(start - pd.Timedelta(days=10)).date().isoformat(),
+                          end=(cutoff + pd.Timedelta(days=1)).date().isoformat(),
+                          auto_adjust=True, progress=False, threads=False, timeout=20, keepna=True)
+    except Exception as error:
+        raise MarketDataError(f"無法下載 {currency} 兌美元匯率。") from error
+    if raw is None or raw.empty or "Close" not in raw:
+        raise MarketDataError(f"缺少 {currency} 兌美元匯率。")
+    if isinstance(raw.columns, pd.MultiIndex):
+        raw = raw.xs(symbol, axis=1, level=-1)
+    rates = raw.loc[:, ["Close"]].apply(pd.to_numeric, errors="coerce")
+    rates.index = pd.DatetimeIndex(rates.index).tz_localize(None).normalize()
+    rates = rates.sort_index().dropna()
+    if rates.empty or rates.index.has_duplicates or not np.isfinite(rates.to_numpy()).all() or (rates <= 0).any().any():
+        raise MarketDataError(f"{currency} 兌美元匯率無效。")
+    return rates
+
+
+def _rates_on_dates(rates: pd.DataFrame, dates: pd.DatetimeIndex, currency: str) -> pd.DataFrame:
+    positions = rates.index.get_indexer(dates, method="pad")
+    if (positions < 0).any():
+        raise MarketDataError(f"缺少 {currency} 的歷史匯率。")
+    selected = rates.iloc[positions].copy()
+    if ((dates - selected.index) > pd.Timedelta(days=5)).any():
+        raise MarketDataError(f"{currency} 的歷史匯率過期。")
+    selected.index = dates
+    return selected
 
 
 def validate_daily_prices(
@@ -881,34 +946,60 @@ def download_market_snapshot(
     symbols = list(tickers)
     if len(symbols) < 2 or len(symbols) != len(set(symbols)):
         raise ValueError("請提供至少兩個不重複的 Yahoo 代號。")
-    try:
-        raw = yf.download(
-            symbols, start=start.date().isoformat(), end=(cutoff + pd.Timedelta(days=1)).date().isoformat(),
-            auto_adjust=True, group_by="column", progress=False, threads=False, timeout=20, keepna=True,
-        )
-    except (OSError, RuntimeError, ValueError, YFException) as error:
-        raise MarketDataError(f"{YAHOO_SOURCE} 無法下載行情（{'、'.join(symbols)}）。") from error
-    if raw is None or raw.empty or "Close" not in raw:
-        raise MarketDataError(f"{YAHOO_SOURCE} 未回傳收盤價（{'、'.join(symbols)}）。")
-
-    def field(name: str) -> pd.DataFrame:
-        frame = raw[name].copy() if name in raw else pd.DataFrame(index=raw.index)
-        frame.index = pd.DatetimeIndex(frame.index).tz_localize(None).normalize()
-        return frame.sort_index().loc[start:cutoff]
-
-    close, opens, volume = field("Close"), field("Open"), field("Volume")
-    if warmup_before is not None:
-        # A newly listed ETF may lack the early warm-up period. Keep all rows
-        # once each requested price series starts, and always check the full
-        # estimation window. Interior and trailing gaps are never filled.
-        fields = (close, opens) if require_open else (close,)
-        first_prices = [
-            frame[symbol].first_valid_index() for frame in fields for symbol in symbols if symbol in frame
-        ]
-        started = [day for day in first_prices if day is not None]
-        if started:
-            first = min(max(started), warmup_before)
-            close, opens, volume = close.loc[first:], opens.loc[first:], volume.loc[first:]
+    histories, rates_cache = {}, {}
+    for symbol in symbols:
+        try:
+            history = yf.Ticker(symbol).history(
+                start=start.date().isoformat(), end=(cutoff + pd.Timedelta(days=1)).date().isoformat(),
+                auto_adjust=True, keepna=False, timeout=20,
+            )
+        except (OSError, RuntimeError, ValueError, YFException) as error:
+            raise MarketDataError(f"{YAHOO_SOURCE} 無法下載 {symbol} 行情。") from error
+        if history is None or history.empty or "Close" not in history:
+            raise MarketDataError(f"{YAHOO_SOURCE} 未回傳 {symbol} 的收盤價。")
+        history = history.copy()
+        history.index = pd.DatetimeIndex(history.index).tz_localize(None).normalize()
+        history = history.sort_index().loc[start:cutoff]
+        if history.empty:
+            raise MarketDataError(f"{symbol} 在指定期間沒有行情。")
+        if history.index.has_duplicates:
+            raise MarketDataError(f"{symbol} 行情日期重複。")
+        history["Close"] = pd.to_numeric(history["Close"], errors="coerce")
+        validate_daily_prices(history[["Close"]].rename(columns={"Close": symbol}), [symbol],
+                              source=YAHOO_SOURCE, field="收盤價")
+        currency, multiplier = _currency(symbol)
+        if warmup_before is not None and history.index[0] > warmup_before:
+            raise MarketDataError(f"{symbol} 缺少必要的歷史行情。")
+        if currency != "USD":
+            if currency not in rates_cache:
+                rates_cache[currency] = _exchange_rates(currency, start, cutoff)
+            # The previous FX close is available before markets open and avoids using
+            # a later same-day FX close in historical decisions.
+            rates = _rates_on_dates(rates_cache[currency], history.index - pd.Timedelta(days=1), currency)
+            history["Close"] = history["Close"].to_numpy() * rates["Close"].to_numpy() * multiplier
+            if "Open" in history:
+                history["Open"] = history["Open"].to_numpy() * rates["Close"].to_numpy() * multiplier
+        else:
+            history["Close"] *= multiplier
+            if "Open" in history:
+                history["Open"] *= multiplier
+        histories[symbol] = history
+    close = pd.concat({symbol: histories[symbol]["Close"] for symbol in symbols}, axis=1)
+    common = close.dropna().index
+    if common.empty:
+        raise MarketDataError("各標的沒有共同交易日。")
+    common_gaps = common.to_series().diff()
+    if (common_gaps > pd.Timedelta(days=14)).any():
+        raise MarketDataError("共同交易日中斷超過 14 天，請確認資料是否完整。")
+    if (cutoff - common[-1]) > pd.Timedelta(days=7):
+        raise MarketDataError(f"共同行情停在 {common[-1].date()}，請檢查標的是否停牌或資料延遲。")
+    for symbol, history in histories.items():
+        gaps = history.index.to_series().diff()
+        if (gaps > pd.Timedelta(days=14)).any():
+            raise MarketDataError(f"{symbol} 的行情中斷超過 14 天，請確認是否停牌或資料不完整。")
+    close = close.loc[common]
+    opens = pd.concat({symbol: histories[symbol].get("Open", pd.Series(dtype=float)) for symbol in symbols}, axis=1).reindex(common)
+    volume = pd.concat({symbol: histories[symbol].get("Volume", pd.Series(dtype=float)) for symbol in symbols}, axis=1).reindex(common)
     return market_snapshot(close, opens, volume, symbols, cutoff, YAHOO_SOURCE, require_open=require_open)
 
 
@@ -927,6 +1018,7 @@ class LiveQuotes:
     times: dict[str, str]
     updated_at: str
     source: str = YAHOO_SOURCE
+    currencies: dict[str, str] | None = None
 
     def check_freshness(self) -> None:
         now = datetime.now(timezone.utc)
@@ -943,6 +1035,7 @@ def download_live_quotes(symbols: Sequence[str]) -> LiveQuotes:
 
     prices: dict[str, float] = {}
     times: dict[str, str] = {}
+    currencies: dict[str, str] = {}
     for symbol in symbols:
         ticker = yf.Ticker(symbol)
         try:
@@ -977,9 +1070,30 @@ def download_live_quotes(symbols: Sequence[str]) -> LiveQuotes:
         move = value / float(checked[symbol].iloc[-1]) - 1
         if abs(move) > MAX_DAILY_PRICE_MOVE + 1e-12:
             raise MarketDataError(f"{symbol} 即時報價較上一交易日收盤變動 {move:+.1%}，已超過熔斷門檻。")
+        currency, multiplier = _currency(symbol)
+        currencies[symbol] = currency
+        if currency != "USD":
+            fx_symbol = f"{currency}USD=X"
+            try:
+                fx_bars = yf.Ticker(fx_symbol).history(period="1d", interval="1m", auto_adjust=False, timeout=15)
+                if fx_bars.empty or "Close" not in fx_bars:
+                    raise ValueError("缺少匯率")
+                fx = pd.to_numeric(fx_bars["Close"], errors="coerce").dropna().sort_index()
+                fx_stamp = pd.Timestamp(fx.index[-1])
+                if fx_stamp.tzinfo is None or not timedelta(0) <= now - fx_stamp.to_pydatetime() <= QUOTE_MAX_AGE:
+                    raise ValueError("匯率時間已過期")
+                fx_value = float(fx.iloc[-1])
+                if not math.isfinite(fx_value) or fx_value <= 0:
+                    raise ValueError("匯率無效")
+            except (OSError, RuntimeError, ValueError, IndexError, YFException) as error:
+                raise MarketDataError(f"無法取得有效的 {currency} 兌美元即時匯率。") from error
+            value *= fx_value * multiplier
+            stamp = min(stamp, fx_stamp)
+        else:
+            value *= multiplier
         prices[symbol] = value
         times[symbol] = stamp.tz_convert("Asia/Taipei").isoformat()
-    quotes = LiveQuotes(prices, times, datetime.now(timezone.utc).isoformat())
+    quotes = LiveQuotes(prices, times, datetime.now(timezone.utc).isoformat(), currencies=currencies)
     quotes.check_freshness()
     return quotes
 

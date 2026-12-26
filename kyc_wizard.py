@@ -150,13 +150,14 @@ def render(goal_options: Mapping[str, GoalType]) -> tuple[GoalInputs, FinancialI
             _money("property", "不動產市值")
             _money("debt", "總負債餘額")
     else:
-        st.caption("請依實際想法回答以下情境題。")
-        for question in QUESTIONS:
-            draft.setdefault(question.id, None)
-            _widget("radio", question.id, f"{question.id}｜{question.prompt}", default=None,
-                    options=list(range(len(question.choices))),
-                    index=None if draft[question.id] is None else int(draft[question.id]),
-                    format_func=lambda item, q=question: q.choices[item].text)
+        st.caption("請依實際想法回答；點選整張選項卡即可選擇，每題單選。")
+        with st.container(key="kyc_choice_cards"):
+            for question in QUESTIONS:
+                draft.setdefault(question.id, None)
+                _widget("radio", question.id, f"{question.id}｜{question.prompt}", default=None,
+                        options=list(range(len(question.choices))),
+                        index=None if draft[question.id] is None else int(draft[question.id]),
+                        format_func=lambda item, q=question: q.choices[item].text)
         with st.expander("情境補充問答（選填）", expanded=False):
             st.caption("若允許雲端補充診斷，已填寫的開放題與雷達分數會送至雲端；請勿輸入可識別個資。")
             for key, prompt in OPEN_QUESTIONS.items():

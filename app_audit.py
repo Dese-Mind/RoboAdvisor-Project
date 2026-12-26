@@ -346,7 +346,7 @@ def render_audit_app() -> None:
         st.caption(f"畫像來源：使用者問卷｜完成時間：{time_label}｜僅保留於本次使用期間")
         st.info("使用現在的投資畫像模擬過往行情，不代表當時實際取得的投資建議或未來績效。")
         st.caption("僅帶入投資畫像；行情、標的池與其他回測條件以稽核端側欄設定為準。")
-        st.caption("請先按「估計當期訊號與配置」，再到「② 歷史回測」按「執行歷史回測」。")
+        st.caption("可直接到「② 歷史回測」執行回測，也可先估計當期訊號。")
     else:
         profile = profiles[settings["preset"]]
     show_profile(profile)
@@ -396,22 +396,32 @@ def render_audit_app() -> None:
     market = market if market is not None and market[0] == key and "updated_at" in market[1] else None
     with tabs[1]:
         if market is None:
-            st.info("請先估計目前設定的當期訊號。")
-        elif st.button("執行歷史回測", type="primary"):
+            st.caption("可直接執行回測，系統會載入目前設定的行情。")
+        if st.button("執行歷史回測", type="primary"):
             st.session_state.pop("audit_backtest", None)
             st.session_state.pop("stress_tau_result", None)
             try:
                 with st.spinner("依每個決策日重新訓練並逐日計算交易…"):
-                    result = backtest(market[1], profile, settings)
+                    if market is None:
+                        cutoff = latest_us_data_cutoff() if settings["source"] == YAHOO_SOURCE else None
+                        snapshot = download_market_data(
+                            settings["years"], settings["source"], settings["symbols"], cutoff,
+                            require_open=settings["execution"] == "隔日開盤價", model=model,
+                        )
+                        data = {"close": snapshot.close, "open": snapshot.open, "volume": snapshot.volume,
+                                "end": snapshot.cutoff, "source": snapshot.source, "updated_at": snapshot.updated_at}
+                    else:
+                        data = market[1]
+                    result = backtest(data, profile, settings)
                 st.session_state["audit_backtest"] = (key, result)
             except (ValueError, RuntimeError, OSError, ArithmeticError) as error:
                 st.error(str(error))
         entry = st.session_state.get("audit_backtest")
-        if market is not None and entry is not None and entry[0] == key:
+        if entry is not None and entry[0] == key:
             show_backtest(entry[1], settings)
 
     entry = st.session_state.get("audit_backtest")
-    result = entry[1] if market is not None and entry is not None and entry[0] == key else None
+    result = entry[1] if entry is not None and entry[0] == key else None
     with tabs[2]:
         if result is None:
             st.info("請先完成目前設定的回測。")

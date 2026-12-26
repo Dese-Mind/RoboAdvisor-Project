@@ -25,6 +25,7 @@ from kyc_engine import (
 RECORD_FILENAME = "client_advice.json"
 SCHEMA_VERSION = 1
 PersonalView = tuple[str, float, float]
+PersonalViews = tuple[PersonalView, ...]
 
 
 class RecommendationDetails(TypedDict):
@@ -62,7 +63,7 @@ class KYCRecord:
 class AdviceRecord:
     kyc_id: str
     symbols: tuple[str, ...]
-    personal_view: PersonalView | None
+    personal_view: PersonalViews | None
     decision_cycle: str
     recommendation: Recommendation
 
@@ -114,7 +115,7 @@ def delete_kyc_records(path: Path) -> bool:
 
 
 def save_advice(
-    path: Path, kyc: KYCRecord, symbols: tuple[str, ...], personal_view: PersonalView | None,
+    path: Path, kyc: KYCRecord, symbols: tuple[str, ...], personal_view: PersonalViews | None,
     decision_cycle: str, recommendation: Recommendation,
 ) -> AdviceRecord:
     """Write advice and its exact parent questionnaire together in one atomic snapshot."""
@@ -242,14 +243,18 @@ def _restore_advice(data: dict, kyc: KYCRecord) -> AdviceRecord:
             raise ValueError("配置快照的文字欄位無效。")
     view = data["personal_view"]
     if view is not None:
-        ticker, excess, confidence = view
-        if (ticker not in symbols or not _finite_number(excess) or not _finite_number(confidence)
-                or round(abs(excess) * 100) not in range(1, 31)
-                or round(confidence * 100) not in range(10, 96, 5)
-                or not math.isclose(excess, round(excess * 100) / 100, abs_tol=1e-12)
-                or not math.isclose(confidence, round(confidence * 100) / 100, abs_tol=1e-12)):
+        # Older snapshots stored a single [ticker, excess, confidence] row.
+        rows = [view] if view and isinstance(view[0], str) else view
+        if not isinstance(rows, list) or not rows:
             raise ValueError("配置快照的個人觀點設定無效。")
-        view = (ticker, excess, confidence)
+        restored, seen = [], set()
+        for ticker, excess, confidence in rows:
+            if (ticker not in symbols or ticker in seen or not _finite_number(excess) or not _finite_number(confidence)
+                    or not -1.0 <= excess <= 1.0 or not 0 < confidence < 1):
+                raise ValueError("配置快照的個人觀點設定無效。")
+            seen.add(ticker)
+            restored.append((ticker, excess, confidence))
+        view = tuple(restored)
     recommendation["model_names"] = tuple(names)
     cycle = data["decision_cycle"]
     if not re.fullmatch(r"\d{4}-(0[1-9]|1[0-2])", cycle):

@@ -108,6 +108,25 @@ input::placeholder, textarea::placeholder {color: #475569; opacity: 1;}
 [data-testid="stProgress"] [data-baseweb="progress-bar"] > div:first-child > div {background-color: #1B5E4A;}
 [data-testid="stProgress"] p {color: #0F172A;}
 
+/* Questionnaire choices remain native accessible radio controls; each label is the full hit area. */
+.st-key-kyc_choice_cards [data-testid="stRadio"] {margin: .4rem 0 1.2rem;}
+.st-key-kyc_choice_cards [data-testid="stWidgetLabel"] p {font-weight: 700; line-height: 1.6;}
+.st-key-kyc_choice_cards [role="radiogroup"] {gap: .7rem; width: 100%;}
+.st-key-kyc_choice_cards [role="radiogroup"] label {
+    display: flex; align-items: center; box-sizing: border-box; width: 100%; min-height: 4.4rem;
+    padding: 1.1rem 1.2rem; border: 1px solid #CBD5E1; border-radius: 12px;
+    background: #FFFFFF; color: #0F172A; cursor: pointer;
+}
+.st-key-kyc_choice_cards [role="radiogroup"] label:hover {
+    background: #F0F7F3; border-color: #1B5E4A;
+}
+.st-key-kyc_choice_cards [role="radiogroup"] label:has(input:checked) {
+    background: #E4F0EB; border: 2px solid #1B5E4A; color: #0F172A;
+}
+.st-key-kyc_choice_cards [role="radiogroup"] label:focus-within {outline: 2px solid #1B5E4A; outline-offset: 2px;}
+.st-key-kyc_choice_cards [role="radiogroup"] label > div:last-child {flex: 1;}
+.st-key-kyc_choice_cards [role="radiogroup"] label p {color: #0F172A; line-height: 1.55;}
+
 /* Custom cards use explicit foreground colours on every surface. */
 .hero {padding: 1.8rem 2rem; border-radius: 20px;
     background: linear-gradient(110deg, #103D34, #1B5E4A); color: #FFFFFF;
@@ -236,7 +255,7 @@ if page == "home":
                 )
             with market_column:
                 st.button(
-                    "市場看盤｜ETF 行情與走勢", key="home_market", type="secondary",
+                    "市場看盤｜股票、ETF 與指數", key="home_market", type="secondary",
                     width="stretch", on_click=navigate, args=("market",),
                 )
         st.markdown("""
